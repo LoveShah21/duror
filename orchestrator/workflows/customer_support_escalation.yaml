@@ -1,0 +1,24 @@
+version: "1.0.0"
+name: "customer_support_escalation"
+defaults:
+  retry_policy:
+    max_attempts: 3
+    initial_interval_seconds: 2
+    backoff_rate: 2
+    max_interval_seconds: 10
+  timeout_seconds: 30
+checkpoint_policy:
+  mode: "all_steps"
+steps:
+  - name: "classify_refund_request"
+    type: "llm_step"
+    checkpoint_boundary: true
+    model: "gpt-4o-mini"
+    prompt: "You are an expert evaluator assessing a customer support classification. Classify the customer refund request: {{inputs.text}}"
+  - name: "execute_refund_payout"
+    type: "tool_step"
+    checkpoint_boundary: true
+    tool_identifier: "payout_processor"
+    arguments:
+      customer_id: "{{inputs.customer_id}}"
+      amount: 50

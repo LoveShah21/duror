@@ -1,0 +1,26 @@
+[project]
+name = "duror-worker"
+version = "1.0.0"
+description = "Duror Python worker for durable agent execution"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "psycopg2-binary>=2.9.9",
+    "redis>=5.0.1",
+    "pyyaml>=6.0.1",
+    "jmespath>=1.0.1",
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0",
+    "opentelemetry-exporter-otlp>=1.20.0",
+    "openai>=1.12.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

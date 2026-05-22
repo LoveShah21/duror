@@ -1,0 +1,21 @@
+openai:
+  gpt-4o:
+    input_usd_per_1k: 0.005
+    output_usd_per_1k: 0.015
+  gpt-4o-mini:
+    input_usd_per_1k: 0.00015
+    output_usd_per_1k: 0.0006
+  gpt-3.5-turbo:
+    input_usd_per_1k: 0.001
+    output_usd_per_1k: 0.002
+anthropic:
+  claude-3-5-sonnet-20241022:
+    input_usd_per_1k: 0.003
+    output_usd_per_1k: 0.015
+  claude-3-haiku-20240307:
+    input_usd_per_1k: 0.00025
+    output_usd_per_1k: 0.00125
+openai_compatible:  # fallback for self-hosted or proxy endpoints
+  default:
+    input_usd_per_1k: 0.001
+    output_usd_per_1k: 0.002

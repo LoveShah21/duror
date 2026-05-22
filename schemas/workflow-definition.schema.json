@@ -1,0 +1,151 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "WorkflowDefinition",
+  "type": "object",
+  "required": ["version", "name", "steps"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "retry_policy": {
+          "$ref": "#/definitions/RetryPolicy"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "checkpoint_policy": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["all_steps", "explicit"]
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/Step"
+      }
+    }
+  },
+  "definitions": {
+    "RetryPolicy": {
+      "type": "object",
+      "required": ["max_attempts"],
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "initial_interval_seconds": {
+          "type": "number",
+          "minimum": 0.1
+        },
+        "backoff_rate": {
+          "type": "number",
+          "minimum": 1.0
+        },
+        "max_interval_seconds": {
+          "type": "number",
+          "minimum": 1.0
+        }
+      }
+    },
+    "ToolBinding": {
+      "type": "object",
+      "required": ["name", "tool_identifier"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "tool_identifier": {
+          "type": "string"
+        },
+        "classification": {
+          "type": "string",
+          "enum": ["deterministic_read", "nondeterministic_read", "side_effecting"]
+        },
+        "arguments": {
+          "type": "object"
+        }
+      }
+    },
+    "Step": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["llm_step", "tool_step", "branch_step", "human_approval_step"]
+        },
+        "checkpoint_boundary": {
+          "type": "boolean"
+        },
+        "retry_policy": {
+          "$ref": "#/definitions/RetryPolicy"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "model": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ToolBinding"
+          }
+        },
+        "tool_identifier": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "expression": {
+          "type": "string"
+        },
+        "on_true": {
+          "type": "string"
+        },
+        "on_false": {
+          "type": "string"
+        },
+        "approval_config": {
+          "type": "object"
+        },
+        "on_approve": {
+          "type": "string"
+        },
+        "on_reject": {
+          "type": "string"
+        },
+        "on_timeout": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
