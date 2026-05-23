@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.workflowEvents = exports.ExpressionEvaluationError = exports.NotImplementedInV1Error = void 0;
+exports.workflowEvents = exports.WorkflowFailureMode = exports.ExpressionEvaluationError = exports.NotImplementedInV1Error = void 0;
 exports.validateWorkflowDefinition = validateWorkflowDefinition;
 exports.registerWorkflowDefinition = registerWorkflowDefinition;
 exports.getWorkflowDefinition = getWorkflowDefinition;
@@ -54,6 +54,7 @@ const yaml = __importStar(require("yaml"));
 const client_1 = require("../db/client");
 const producer_1 = require("../queue/producer");
 const telemetry_1 = require("../telemetry");
+const metrics_1 = require("../metrics");
 // Custom V1 Errors
 class NotImplementedInV1Error extends Error {
     constructor(message) {
@@ -69,6 +70,13 @@ class ExpressionEvaluationError extends Error {
     }
 }
 exports.ExpressionEvaluationError = ExpressionEvaluationError;
+// ── Workflow Failure Modes (ARCHITECTURE.md Section 1) ─────────────────────
+var WorkflowFailureMode;
+(function (WorkflowFailureMode) {
+    WorkflowFailureMode["HARD_FAIL"] = "hard_fail";
+    WorkflowFailureMode["PAUSED_NEEDS_REVIEW"] = "paused";
+    WorkflowFailureMode["ROLLBACK"] = "rollback";
+})(WorkflowFailureMode || (exports.WorkflowFailureMode = WorkflowFailureMode = {}));
 // EventEmitter for streaming real-time workflow run event updates via WebSockets
 exports.workflowEvents = new events_1.EventEmitter();
 const definitionsRegistry = new Map();
@@ -190,6 +198,85 @@ function notifyWorkflowUpdate(workflowRunId, eventData) {
     exports.workflowEvents.emit(workflowRunId, eventData);
 }
 /**
+ * HARD_FAIL: Marks workflow as failed with OTel event and WebSocket notification.
+ * Per ARCHITECTURE.md: emit workflow.failed span event, update DB, notify clients.
+ */
+async function hardFail(client, workflowRunId, workflowRun, stepName, errorMessage, errorType = 'GENERIC_ERROR') {
+    const failureReason = `Step "${stepName}" failed (${errorType}): ${errorMessage}`;
+    await client.query(`UPDATE workflow_runs
+     SET status = 'failed',
+         failed_at = NOW(),
+         failure_reason = $1,
+         error_message = $2,
+         updated_at = NOW()
+     WHERE id = $3`, [failureReason, errorMessage, workflowRunId]);
+    // OTel span event for workflow.failed and closure
+    const span = telemetry_1.activeWorkflowSpans.get(workflowRunId);
+    if (span) {
+        span.addEvent('workflow.failed', {
+            'failure_mode': WorkflowFailureMode.HARD_FAIL,
+            'step_name': stepName,
+            'error': errorMessage,
+            'error_type': errorType
+        });
+        span.recordException(new Error(errorMessage));
+    }
+    await (0, telemetry_1.closeWorkflowSpan)(workflowRunId, 'failed', client);
+    metrics_1.workflowRunsCounter.labels({
+        workflow_name: workflowRun.workflow_name,
+        workflow_version: workflowRun.workflow_version,
+        tenant_id: workflowRun.tenant_id,
+        outcome: 'failed',
+    }).inc();
+    const start = new Date(workflowRun.created_at).getTime();
+    const durationSec = (Date.now() - start) / 1000;
+    metrics_1.workflowDurationHistogram.labels({
+        workflow_name: workflowRun.workflow_name,
+        workflow_version: workflowRun.workflow_version,
+        tenant_id: workflowRun.tenant_id,
+        outcome: 'failed',
+    }).observe(durationSec);
+    notifyWorkflowUpdate(workflowRunId, {
+        type: 'workflow.failed',
+        id: workflowRunId,
+        status: 'failed',
+        failure_mode: WorkflowFailureMode.HARD_FAIL,
+        step_name: stepName,
+        error_message: errorMessage
+    });
+}
+/**
+ * PAUSED_NEEDS_REVIEW: Parks workflow, creates human_tasks row.
+ * Per ARCHITECTURE.md: write human_tasks with context, set workflow paused.
+ */
+async function pauseForReview(client, workflowRunId, workflowRun, stepRunId, stepName, errorMessage) {
+    await client.query(`UPDATE workflow_runs
+     SET status = 'paused',
+         paused_at = NOW(),
+         updated_at = NOW()
+     WHERE id = $1`, [workflowRunId]);
+    await client.query(`INSERT INTO human_tasks (
+       workflow_run_id, step_run_id, task_type, context, tenant_id
+     ) VALUES ($1, $2, 'review_failure', $3, $4)`, [
+        workflowRunId,
+        stepRunId,
+        JSON.stringify({
+            step_name: stepName,
+            error_message: errorMessage,
+            paused_at: new Date().toISOString(),
+            required_action: 'retry|skip|abort'
+        }),
+        workflowRun.tenant_id
+    ]);
+    notifyWorkflowUpdate(workflowRunId, {
+        type: 'workflow.paused',
+        id: workflowRunId,
+        status: 'paused',
+        step_name: stepName,
+        error_message: errorMessage
+    });
+}
+/**
  * Executes a single state transition for a workflow run using advisory locks.
  */
 async function runTransition(workflowRunId) {
@@ -203,7 +290,25 @@ async function runTransition(workflowRunId) {
         }
         const workflowRun = runResult.rows[0];
         // If workflow run is in a terminal state, no transitions are needed
-        if (['completed', 'failed', 'cancelled'].includes(workflowRun.status)) {
+        // Note: 'paused' is NOT terminal — it resumes via PATCH /workflows/:id/resume
+        if (['completed', 'failed', 'cancelled', 'rolled_back'].includes(workflowRun.status)) {
+            if (telemetry_1.activeWorkflowSpans.has(workflowRunId)) {
+                await (0, telemetry_1.closeWorkflowSpan)(workflowRunId, workflowRun.status, client);
+                metrics_1.workflowRunsCounter.labels({
+                    workflow_name: workflowRun.workflow_name,
+                    workflow_version: workflowRun.workflow_version,
+                    tenant_id: workflowRun.tenant_id,
+                    outcome: workflowRun.status,
+                }).inc();
+                const start = new Date(workflowRun.created_at).getTime();
+                const durationSec = (Date.now() - start) / 1000;
+                metrics_1.workflowDurationHistogram.labels({
+                    workflow_name: workflowRun.workflow_name,
+                    workflow_version: workflowRun.workflow_version,
+                    tenant_id: workflowRun.tenant_id,
+                    outcome: workflowRun.status,
+                }).observe(durationSec);
+            }
             return;
         }
         // 3. Retrieve the workflow definition
@@ -235,13 +340,21 @@ async function runTransition(workflowRunId) {
             await client.query(`UPDATE workflow_runs 
          SET status = 'completed', output_payload = $1, updated_at = NOW() 
          WHERE id = $2`, [outputPayload, workflowRunId]);
-            // Handle OTel Tracing
-            const parentTraceparent = workflowRun.input_payload?._otel_context?.traceparent;
-            if (parentTraceparent) {
-                const span = (0, telemetry_1.startWorkflowSpan)(workflowRun.workflow_name, workflowRun.workflow_version, workflowRunId, workflowRun.tenant_id, parentTraceparent);
-                span.setAttribute('workflow.status', 'completed');
-                span.end();
-            }
+            await (0, telemetry_1.closeWorkflowSpan)(workflowRunId, 'completed', client);
+            metrics_1.workflowRunsCounter.labels({
+                workflow_name: workflowRun.workflow_name,
+                workflow_version: workflowRun.workflow_version,
+                tenant_id: workflowRun.tenant_id,
+                outcome: 'completed',
+            }).inc();
+            const start = new Date(workflowRun.created_at).getTime();
+            const durationSec = (Date.now() - start) / 1000;
+            metrics_1.workflowDurationHistogram.labels({
+                workflow_name: workflowRun.workflow_name,
+                workflow_version: workflowRun.workflow_version,
+                tenant_id: workflowRun.tenant_id,
+                outcome: 'completed',
+            }).observe(durationSec);
             notifyWorkflowUpdate(workflowRunId, {
                 id: workflowRunId,
                 status: 'completed',
@@ -277,18 +390,27 @@ async function runTransition(workflowRunId) {
             return;
         }
         if (failedStep) {
-            const maxAttempts = currentStep.retry_policy?.max_attempts ?? definition.defaults?.retry_policy?.max_attempts ?? 1;
+            const retryPolicy = currentStep.retry_policy ?? definition.defaults?.retry_policy ?? {};
+            const maxAttempts = retryPolicy.max_attempts ?? 1;
             const currentAttempt = failedStep.attempt;
-            if (currentAttempt < maxAttempts) {
-                // Schedule next attempt
+            const failedErrorType = failedStep.error_type ?? '';
+            const nonRetryableErrors = retryPolicy.non_retryable_errors ?? [];
+            const stepFailureMode = currentStep.failure_mode ?? 'hard_fail';
+            // Non-retryable error check: even if attempts remain, HARD_FAIL immediately
+            const isNonRetryable = nonRetryableErrors.includes(failedErrorType);
+            if (!isNonRetryable && currentAttempt < maxAttempts) {
+                // Schedule next retry attempt
                 const nextAttempt = currentAttempt + 1;
                 const newStepRunId = crypto.randomUUID();
                 const workflowContext = await buildWorkflowContext(client, workflowRun, stepRuns);
-                const retryPolicy = currentStep.retry_policy ?? definition.defaults?.retry_policy ?? {};
                 const delayMs = calculateRetryDelay(retryPolicy, currentAttempt);
                 const idempotencyKey = `${workflowRunId}:${currentStep.name}:${nextAttempt}`;
+                const traceparent = (telemetry_1.activeWorkflowSpans.get(workflowRunId) ? (0, telemetry_1.serializeSpanContext)(telemetry_1.activeWorkflowSpans.get(workflowRunId)) : null) || workflowRun.input_payload?._otel_context?.traceparent || undefined;
+                const stepPayloadWithTrace = traceparent
+                    ? { ...workflowContext, ...currentStep, _otel_context: { traceparent } }
+                    : { ...workflowContext, ...currentStep };
                 await client.query(`INSERT INTO step_runs (
-             id, workflow_run_id, step_name, step_type, step_index, 
+             id, workflow_run_id, step_name, step_type, step_index,
              idempotency_key, status, attempt, input_payload, retry_policy, retry_count, tenant_id
            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, [
                     newStepRunId,
@@ -299,47 +421,46 @@ async function runTransition(workflowRunId) {
                     idempotencyKey,
                     'pending',
                     nextAttempt,
-                    workflowContext,
+                    stepPayloadWithTrace,
                     retryPolicy,
                     currentAttempt,
                     workflowRun.tenant_id
                 ]);
-                await (0, producer_1.enqueueStepRun)(newStepRunId, currentStep.name, workflowContext, delayMs, workflowRun.tenant_id);
+                await (0, producer_1.enqueueStepRun)(newStepRunId, currentStep.name, stepPayloadWithTrace, delayMs, workflowRun.tenant_id, traceparent);
                 notifyWorkflowUpdate(workflowRunId, {
                     id: workflowRunId,
                     status: 'running',
                     current_step_index: currentStepIndex,
-                    latest_step_run_id: newStepRunId
+                    latest_step_run_id: newStepRunId,
+                    retry_attempt: nextAttempt
                 });
                 return;
+            }
+            // HARD_FAIL or PAUSED_NEEDS_REVIEW based on step's failure_mode
+            const errorMsg = failedStep.error_message ?? 'Unknown error';
+            if (stepFailureMode === WorkflowFailureMode.PAUSED_NEEDS_REVIEW) {
+                await pauseForReview(client, workflowRunId, workflowRun, failedStep.id, currentStep.name, errorMsg);
+            }
+            else if (stepFailureMode === WorkflowFailureMode.ROLLBACK) {
+                // V1 ROLLBACK stub: log and hard fail
+                console.warn(`[Duror] ROLLBACK failure mode not fully implemented in V1. Falling back to HARD_FAIL for workflow ${workflowRunId}`);
+                await hardFail(client, workflowRunId, workflowRun, currentStep.name, errorMsg, failedErrorType);
             }
             else {
-                // Max attempts reached. Workflow run has failed.
-                const errorMessage = `Step "${currentStep.name}" failed after ${currentAttempt} attempts. Last error: ${failedStep.error_message}`;
-                await client.query(`UPDATE workflow_runs 
-           SET status = 'failed', error_message = $1, updated_at = NOW() 
-           WHERE id = $2`, [errorMessage, workflowRunId]);
-                // Handle OTel Tracing
-                const parentTraceparent = workflowRun.input_payload?._otel_context?.traceparent;
-                if (parentTraceparent) {
-                    const span = (0, telemetry_1.startWorkflowSpan)(workflowRun.workflow_name, workflowRun.workflow_version, workflowRunId, workflowRun.tenant_id, parentTraceparent);
-                    span.setAttribute('workflow.status', 'failed');
-                    span.recordException(new Error(errorMessage));
-                    span.end();
-                }
-                notifyWorkflowUpdate(workflowRunId, {
-                    id: workflowRunId,
-                    status: 'failed',
-                    error_message: errorMessage
-                });
-                return;
+                // Default: HARD_FAIL
+                await hardFail(client, workflowRunId, workflowRun, currentStep.name, errorMsg, failedErrorType);
             }
+            return;
         }
         // First attempt for this step
         const stepRunId = crypto.randomUUID();
         const workflowContext = await buildWorkflowContext(client, workflowRun, stepRuns);
         const idempotencyKey = `${workflowRunId}:${currentStep.name}:1`;
         const retryPolicy = currentStep.retry_policy ?? definition.defaults?.retry_policy ?? {};
+        const traceparent = (telemetry_1.activeWorkflowSpans.get(workflowRunId) ? (0, telemetry_1.serializeSpanContext)(telemetry_1.activeWorkflowSpans.get(workflowRunId)) : null) || workflowRun.input_payload?._otel_context?.traceparent || undefined;
+        const stepPayloadWithTrace = traceparent
+            ? { ...workflowContext, ...currentStep, _otel_context: { traceparent } }
+            : { ...workflowContext, ...currentStep };
         await client.query(`INSERT INTO step_runs (
          id, workflow_run_id, step_name, step_type, step_index, 
          idempotency_key, status, attempt, input_payload, retry_policy, tenant_id
@@ -352,14 +473,14 @@ async function runTransition(workflowRunId) {
             idempotencyKey,
             'pending',
             1,
-            workflowContext,
+            stepPayloadWithTrace,
             retryPolicy,
             workflowRun.tenant_id
         ]);
         if (workflowRun.status === 'pending') {
             await client.query(`UPDATE workflow_runs SET status = 'running', updated_at = NOW() WHERE id = $1`, [workflowRunId]);
         }
-        await (0, producer_1.enqueueStepRun)(stepRunId, currentStep.name, workflowContext, 0, workflowRun.tenant_id);
+        await (0, producer_1.enqueueStepRun)(stepRunId, currentStep.name, stepPayloadWithTrace, 0, workflowRun.tenant_id, traceparent);
         notifyWorkflowUpdate(workflowRunId, {
             id: workflowRunId,
             status: 'running',
@@ -383,6 +504,12 @@ async function completeStepRun(workflowRunId, stepRunId, params) {
         if (srRes.rows.length === 0)
             throw new Error(`Step run not found: ${stepRunId}`);
         const stepRun = srRes.rows[0];
+        if (stepRun.status === 'completed') {
+            if (!stepRun.checkpoint_id) {
+                throw new Error(`Step run ${stepRunId} is completed but has no checkpoint_id`);
+            }
+            return;
+        }
         if (stepRun.status !== 'in_progress' && stepRun.status !== 'pending') {
             throw new Error(`Step run ${stepRunId} is not active (current status: ${stepRun.status})`);
         }
@@ -436,6 +563,15 @@ async function failStepRun(workflowRunId, stepRunId, error) {
         if (srRes.rows.length === 0)
             throw new Error(`Step run not found: ${stepRunId}`);
         const stepRun = srRes.rows[0];
+        if (stepRun.status === 'failed') {
+            // Already marked failed by worker. Keep details updated.
+            await client.query(`UPDATE step_runs 
+         SET error_message = COALESCE(error_message, $1), 
+             error_type = COALESCE(error_type, $2), 
+             completed_at = COALESCE(completed_at, NOW()) 
+         WHERE id = $3`, [error.message, error.type ?? 'GENERIC_ERROR', stepRunId]);
+            return;
+        }
         if (stepRun.status !== 'in_progress' && stepRun.status !== 'pending') {
             throw new Error(`Step run ${stepRunId} is not active (current status: ${stepRun.status})`);
         }
@@ -466,13 +602,21 @@ async function cancelWorkflowRun(workflowRunId) {
         await client.query(`UPDATE workflow_runs 
        SET status = 'cancelled', updated_at = NOW() 
        WHERE id = $1`, [workflowRunId]);
-        // Handle OTel Tracing
-        const parentTraceparent = workflowRun.input_payload?._otel_context?.traceparent;
-        if (parentTraceparent) {
-            const span = (0, telemetry_1.startWorkflowSpan)(workflowRun.workflow_name, workflowRun.workflow_version, workflowRunId, workflowRun.tenant_id, parentTraceparent);
-            span.setAttribute('workflow.status', 'cancelled');
-            span.end();
-        }
+        await (0, telemetry_1.closeWorkflowSpan)(workflowRunId, 'cancelled', client);
+        metrics_1.workflowRunsCounter.labels({
+            workflow_name: workflowRun.workflow_name,
+            workflow_version: workflowRun.workflow_version,
+            tenant_id: workflowRun.tenant_id,
+            outcome: 'cancelled',
+        }).inc();
+        const start = new Date(workflowRun.created_at).getTime();
+        const durationSec = (Date.now() - start) / 1000;
+        metrics_1.workflowDurationHistogram.labels({
+            workflow_name: workflowRun.workflow_name,
+            workflow_version: workflowRun.workflow_version,
+            tenant_id: workflowRun.tenant_id,
+            outcome: 'cancelled',
+        }).observe(durationSec);
         notifyWorkflowUpdate(workflowRunId, {
             id: workflowRunId,
             status: 'cancelled'

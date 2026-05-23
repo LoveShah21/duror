@@ -12,3 +12,6 @@ export declare function parseTraceparent(traceparent: string): SpanContext | nul
  * Starts a workflow run span.
  */
 export declare function startWorkflowSpan(workflowName: string, workflowVersion: string, workflowRunId: string, tenantId: string, parentTraceparent?: string): Span;
+export declare const activeWorkflowSpans: Map<string, Span>;
+export declare function updateWorkflowSpanStatus(workflowRunId: string, status: string): void;
+export declare function closeWorkflowSpan(workflowRunId: string, status: string, client?: any): Promise<void>;

@@ -51,7 +51,8 @@ export async function enqueueStepRun(
   stepName: string,
   context: any,
   delayMs: number,
-  tenantId: string
+  tenantId: string,
+  traceparent?: string
 ): Promise<void> {
   const queue = getQueueForTenant(tenantId, 'steps');
   
@@ -60,7 +61,8 @@ export async function enqueueStepRun(
     {
       stepRunId,
       stepName,
-      context
+      context,
+      traceparent
     },
     {
       jobId: stepRunId, // Use stepRunId as the jobId to ensure uniqueness
@@ -69,7 +71,7 @@ export async function enqueueStepRun(
     }
   );
   
-  console.log(`Enqueued job for step run ${stepRunId} (step: ${stepName}) with delay ${delayMs}ms`);
+  console.log(`Enqueued job for step run ${stepRunId} (step: ${stepName}) with delay ${delayMs}ms, traceparent: ${traceparent}`);
 }
 
 /**

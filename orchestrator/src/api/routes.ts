@@ -12,7 +12,8 @@ import {
   workflowEvents,
   NotImplementedInV1Error
 } from '../state-machine/interpreter';
-import { startWorkflowSpan, serializeSpanContext } from '../telemetry';
+import { startWorkflowSpan, serializeSpanContext, updateWorkflowSpanStatus } from '../telemetry';
+import { register } from '../metrics';
 
 export async function registerRoutes(fastify: FastifyInstance) {
   
@@ -86,9 +87,14 @@ export async function registerRoutes(fastify: FastifyInstance) {
       });
     }
 
-    // Start OpenTelemetry root span
-    const span = startWorkflowSpan(workflow_name, workflow_version, 'temp-id', tenant_id);
+    const workflowRunId = crypto.randomUUID();
+
+    // Start OpenTelemetry root span with the real workflowRunId
+    const span = startWorkflowSpan(workflow_name, workflow_version, workflowRunId, tenant_id);
     const traceparent = serializeSpanContext(span);
+    const spanContext = span.spanContext();
+    const otelTraceId = spanContext.traceId;
+    const otelSpanId = spanContext.spanId;
     
     // Inject span context into input_payload to propagate trace down to worker steps
     const enrichedInputPayload = {
@@ -96,13 +102,11 @@ export async function registerRoutes(fastify: FastifyInstance) {
       _otel_context: traceparent ? { traceparent } : undefined
     };
 
-    const workflowRunId = crypto.randomUUID();
-
-    // Insert into database
+    // Insert into database, including OTel trace columns
     await query(
       `INSERT INTO workflow_runs (
-        id, tenant_id, workflow_name, workflow_version, status, current_step_index, input_payload
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        id, tenant_id, workflow_name, workflow_version, status, current_step_index, input_payload, otel_trace_id, otel_span_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         workflowRunId,
         tenant_id,
@@ -110,13 +114,11 @@ export async function registerRoutes(fastify: FastifyInstance) {
         workflow_version,
         'pending',
         0,
-        enrichedInputPayload
+        enrichedInputPayload,
+        otelTraceId,
+        otelSpanId
       ]
     );
-
-    // Update span attributes with actual workflow run ID
-    span.setAttribute('workflow.id', workflowRunId);
-    span.end(); // Keep it short, or keep active. We end it, and transitions will link.
 
     // Run transition asynchronously so HTTP response is instant
     setImmediate(() => {
@@ -221,4 +223,120 @@ export async function registerRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: err.message });
     }
   });
+
+  // 8. Resume a paused workflow run
+  fastify.patch('/workflows/:id/resume', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { id: workflowRunId } = request.params as { id: string };
+    const { action } = request.body as { action: 'retry' | 'skip' | 'abort' };
+
+    if (!['retry', 'skip', 'abort'].includes(action)) {
+      return reply.status(400).send({ error: 'action must be one of: retry, skip, abort' });
+    }
+
+    // Verify workflow is paused
+    const runRes = await query('SELECT * FROM workflow_runs WHERE id = $1', [workflowRunId]);
+    if (runRes.rows.length === 0) {
+      return reply.status(404).send({ error: `Workflow run ${workflowRunId} not found` });
+    }
+    const workflowRun = runRes.rows[0];
+    if (workflowRun.status !== 'paused') {
+      return reply.status(400).send({
+        error: `Workflow run is not paused (current status: ${workflowRun.status})`
+      });
+    }
+
+    // Resolve open human task
+    const taskRes = await query(
+      `SELECT id FROM human_tasks
+       WHERE workflow_run_id = $1 AND status = 'open'
+       ORDER BY created_at DESC LIMIT 1`,
+      [workflowRunId]
+    );
+
+    try {
+      if (action === 'abort') {
+        // HARD_FAIL immediately
+        await query(
+          `UPDATE workflow_runs
+           SET status = 'failed', failed_at = NOW(),
+               failure_reason = 'Manually aborted via resume API', updated_at = NOW()
+           WHERE id = $1`,
+          [workflowRunId]
+        );
+      } else if (action === 'retry') {
+        // Reset current failed step to pending, set workflow running
+        await query(
+          `UPDATE step_runs
+           SET status = 'pending', worker_id = NULL, worker_instance_id = NULL,
+               claimed_at = NULL, completed_at = NULL, error_message = NULL
+           WHERE workflow_run_id = $1
+             AND step_index = (SELECT current_step_index FROM workflow_runs WHERE id = $1)
+             AND status = 'failed'
+             AND attempt = (
+               SELECT MAX(attempt) FROM step_runs
+               WHERE workflow_run_id = $1
+                 AND step_index = (SELECT current_step_index FROM workflow_runs WHERE id = $1)
+             )`,
+          [workflowRunId]
+        );
+        await query(
+          `UPDATE workflow_runs SET status = 'running', updated_at = NOW() WHERE id = $1`,
+          [workflowRunId]
+        );
+        // Trigger transition asynchronously
+        setImmediate(() => runTransition(workflowRunId).catch(console.error));
+      } else if (action === 'skip') {
+        // Mark current failed step as skipped (completed with empty output), advance
+        const currentIndex = workflowRun.current_step_index;
+        await query(
+          `UPDATE step_runs
+           SET status = 'completed', output_payload = '{}', completed_at = NOW()
+           WHERE workflow_run_id = $1 AND step_index = $2 AND status = 'failed'`,
+          [workflowRunId, currentIndex]
+        );
+        await query(
+          `UPDATE workflow_runs
+           SET current_step_index = $1, status = 'running', updated_at = NOW()
+           WHERE id = $2`,
+          [currentIndex + 1, workflowRunId]
+        );
+        setImmediate(() => runTransition(workflowRunId).catch(console.error));
+      }
+
+      // Resolve the human task
+      if (taskRes.rows.length > 0) {
+        await query(
+          `UPDATE human_tasks
+           SET status = 'resolved', resolved_at = NOW(), resolution = $1
+           WHERE id = $2`,
+          [JSON.stringify({ action }), taskRes.rows[0].id]
+        );
+      }
+
+      return {
+        workflow_run_id: workflowRunId,
+        action,
+        status: action === 'abort' ? 'failed' : 'running'
+      };
+    } catch (err: any) {
+      return reply.status(500).send({ error: err.message });
+    }
+  });
+
+  // 9. List human tasks for a workflow run
+  fastify.get('/workflows/:id/human-tasks', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { id: workflowRunId } = request.params as { id: string };
+    const res = await query(
+      `SELECT * FROM human_tasks WHERE workflow_run_id = $1 ORDER BY created_at DESC`,
+      [workflowRunId]
+    );
+    return { human_tasks: res.rows };
+  });
+
+  // 10. Prometheus metrics endpoint
+  fastify.get('/metrics', async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header('Content-Type', register.contentType);
+    return register.metrics();
+  });
 }
+

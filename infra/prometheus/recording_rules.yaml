@@ -1,0 +1,38 @@
+groups:
+  - name: duror
+    rules:
+      - record: duror:workflow_success_rate_1h
+        expr: >
+          rate(duror_workflow_runs_total{outcome="completed"}[1h])
+          /
+          rate(duror_workflow_runs_total[1h])
+
+      - record: duror:step_latency_p95_seconds
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le, workflow_name, step_name, step_type, tenant_id)(
+              rate(duror_step_duration_seconds_bucket[5m])
+            )
+          )
+
+      - record: duror:eval_score_mean_5m
+        expr: >
+          sum by (workflow_name, step_name, eval_suite_name, tenant_id)(
+            rate(duror_eval_score_sum[5m])
+          )
+          /
+          sum by (workflow_name, step_name, eval_suite_name, tenant_id)(
+            rate(duror_eval_score_count[5m])
+          )
+
+      - record: duror:eval_score_drift_7d
+        expr: >
+          (
+            sum(rate(duror_eval_score_sum[24h])) by (workflow_name, step_name, tenant_id)
+            / sum(rate(duror_eval_score_count[24h])) by (workflow_name, step_name, tenant_id)
+          )
+          -
+          (
+            sum(rate(duror_eval_score_sum[7d])) by (workflow_name, step_name, tenant_id)
+            / sum(rate(duror_eval_score_count[7d])) by (workflow_name, step_name, tenant_id)
+          )

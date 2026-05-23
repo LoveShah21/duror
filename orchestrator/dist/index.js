@@ -61,6 +61,10 @@ async function main() {
         // 4. Start the Fastify server
         await server.listen({ port, host });
         console.log(`Duror Orchestrator running on http://${host}:${port}`);
+        // 5. Start stale-worker detector (every 60s, reclaims steps with stale heartbeats)
+        const { startStaleWorkerDetector } = await Promise.resolve().then(() => __importStar(require('./jobs/stale-worker-detector')));
+        startStaleWorkerDetector(60_000);
+        console.log('Stale-worker detector started.');
     }
     catch (err) {
         server.log.error(err);

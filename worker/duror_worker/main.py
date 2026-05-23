@@ -87,6 +87,12 @@ def main():
         registry=tool_registry
     )
 
+    # Start Prometheus metrics server if METRICS_PORT is configured
+    metrics_port = os.getenv("METRICS_PORT")
+    if metrics_port:
+        from duror_worker.metrics import start_metrics_server
+        start_metrics_server(int(metrics_port))
+
     poll_and_run(args.db_url, executor, outbox_runner, args.poll_interval)
 
 if __name__ == "__main__":

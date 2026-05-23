@@ -79,18 +79,19 @@ function getQueueForTenant(tenantId, queueName = 'steps') {
  * @param delayMs Optional delay before processing the job (e.g. for backoff retries)
  * @param tenantId UUID of the tenant
  */
-async function enqueueStepRun(stepRunId, stepName, context, delayMs, tenantId) {
+async function enqueueStepRun(stepRunId, stepName, context, delayMs, tenantId, traceparent) {
     const queue = getQueueForTenant(tenantId, 'steps');
     await queue.add(stepName, {
         stepRunId,
         stepName,
-        context
+        context,
+        traceparent
     }, {
         jobId: stepRunId, // Use stepRunId as the jobId to ensure uniqueness
         delay: delayMs > 0 ? delayMs : undefined,
         attempts: 1, // Retries are orchestrated at the state machine level
     });
-    console.log(`Enqueued job for step run ${stepRunId} (step: ${stepName}) with delay ${delayMs}ms`);
+    console.log(`Enqueued job for step run ${stepRunId} (step: ${stepName}) with delay ${delayMs}ms, traceparent: ${traceparent}`);
 }
 /**
  * Clean up connections on shutdown

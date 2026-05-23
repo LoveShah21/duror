@@ -94,16 +94,19 @@ class LlmClient:
             top_p=top_p
         ) as span:
             # Add inputs as trace events for visibility
-            for i, msg in enumerate(messages):
+            for msg in messages:
                 role = msg.get("role", "user")
                 content = msg.get("content", "")
-                span.add_event(
-                    name="gen_ai.user.message" if role == "user" else "gen_ai.assistant.message",
-                    attributes={
-                        f"gen_ai.prompt.{i}.role": role,
-                        f"gen_ai.prompt.{i}.content": content[:8192]  # Truncate to avoid overflow
-                    }
-                )
+                if role == "user":
+                    span.add_event("gen_ai.user.message", {
+                        "content": content[:2000],
+                        "role": "user"
+                    })
+                else:
+                    span.add_event("gen_ai.assistant.message", {
+                        "content": content[:2000],
+                        "role": "assistant"
+                    })
 
             # Call API
             kwargs = {
@@ -142,24 +145,22 @@ class LlmClient:
                 total_tokens = input_tokens + output_tokens
 
             # Calculate cost
-            cost = estimate_cost(model, input_tokens, output_tokens, inferred_provider)
+            response_model = getattr(response, "model", model)
+            cost = estimate_cost(response_model, input_tokens, output_tokens, inferred_provider)
 
             # Record telemetry attributes
             span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
             span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
             span.set_attribute("gen_ai.usage.total_tokens", total_tokens)
             span.set_attribute("gen_ai.response.id", response_id)
-            span.set_attribute("gen_ai.response.model", model)
+            span.set_attribute("gen_ai.response.model", response_model)
             span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
             span.set_attribute("gen_ai.cost_usd", cost)
 
-            span.add_event(
-                name="gen_ai.assistant.message",
-                attributes={
-                    "role": "assistant",
-                    "content": output_content[:8192]
-                }
-            )
+            span.add_event("gen_ai.assistant.message", {
+                "content": output_content[:2000],
+                "role": "assistant"
+            })
 
             return {
                 "content": output_content,

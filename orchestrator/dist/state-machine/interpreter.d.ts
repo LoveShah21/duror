@@ -5,6 +5,11 @@ export declare class NotImplementedInV1Error extends Error {
 export declare class ExpressionEvaluationError extends Error {
     constructor(message: string);
 }
+export declare enum WorkflowFailureMode {
+    HARD_FAIL = "hard_fail",
+    PAUSED_NEEDS_REVIEW = "paused",
+    ROLLBACK = "rollback"
+}
 export declare const workflowEvents: EventEmitter<[never]>;
 export interface WorkflowDefinition {
     name: string;

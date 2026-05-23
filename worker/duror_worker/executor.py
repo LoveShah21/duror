@@ -15,7 +15,7 @@ from duror_worker.checkpoint import save_atomic_checkpoint, get_last_checkpoint
 from duror_worker.outbox import prepare_outbox, complete_outbox, fail_outbox
 from duror_worker.tools.registry import tool_registry, ToolClassification
 from duror_worker.llm.client import LlmClient
-from duror_worker.telemetry import trace_step_run, trace_eval_span
+from duror_worker.telemetry import trace_step_run, trace_eval_span, trace_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,23 @@ def evaluate_expression(expression: str, context: Dict[str, Any]) -> bool:
     return result
 
 
+def _is_retryable_error(error: Exception, retry_policy: dict) -> bool:
+    """
+    Returns True if the error is retryable according to the retry policy.
+    Non-retryable errors take precedence over retryable ones.
+    If neither list is defined, defaults to retryable=True.
+    """
+    error_type = type(error).__name__
+    non_retryable = retry_policy.get("non_retryable_errors", [])
+    retryable = retry_policy.get("retryable_errors", [])
+
+    if error_type in non_retryable:
+        return False
+    if retryable and error_type not in retryable:
+        return False  # explicit retryable list exists but this error isn't in it
+    return True
+
+
 class HeartbeatThread(threading.Thread):
     """
     Background heartbeat thread that extends Postgres claimed_at/heartbeat
@@ -98,29 +115,42 @@ class HeartbeatThread(threading.Thread):
             except Exception as e:
                 logger.error(f"Heartbeat failed to connect to Redis: {e}")
 
-        while not self.stop_event.wait(self.interval_seconds):
-            # 1. Update Postgres step_runs claimed_at
-            try:
-                conn = psycopg2.connect(self.db_url)
-                try:
-                    with conn:
-                        with conn.cursor() as cur:
-                            cur.execute("""
-                                UPDATE step_runs
-                                SET claimed_at = NOW()
-                                WHERE id = %s AND worker_id = %s AND worker_instance_id = %s;
-                            """, (self.step_run_id, self.worker_id, self.worker_instance_id))
-                finally:
-                    conn.close()
-            except Exception as e:
-                logger.error(f"Postgres heartbeat extension failed for {self.step_run_id}: {e}")
+        consecutive_failures = 0
 
-            # 2. Update Redis visibility timeout / BullMQ lock TTL
-            if r_client and self.redis_lock_key:
+        while not self.stop_event.wait(self.interval_seconds):
+            try:
+                # 1. Update Postgres step_runs claimed_at AND last_heartbeat_at
                 try:
-                    r_client.pexpire(self.redis_lock_key, self.lock_duration_ms)
+                    conn = psycopg2.connect(self.db_url)
+                    try:
+                        with conn:
+                            with conn.cursor() as cur:
+                                cur.execute("""
+                                    UPDATE step_runs
+                                    SET claimed_at = NOW(),
+                                        last_heartbeat_at = NOW()
+                                    WHERE id = %s AND worker_id = %s AND worker_instance_id = %s;
+                                """, (self.step_run_id, self.worker_id, self.worker_instance_id))
+                    finally:
+                        conn.close()
                 except Exception as e:
-                    logger.error(f"Redis lock extension failed for {self.redis_lock_key}: {e}")
+                    logger.error(f"Postgres heartbeat extension failed for {self.step_run_id}: {e}")
+                    raise e
+
+                # 2. Update Redis visibility timeout / BullMQ lock TTL
+                if r_client and self.redis_lock_key:
+                    try:
+                        r_client.pexpire(self.redis_lock_key, self.lock_duration_ms)
+                    except Exception as e:
+                        logger.error(f"Redis lock extension failed for {self.redis_lock_key}: {e}")
+                        raise e
+
+                consecutive_failures = 0
+            except Exception as loop_err:
+                consecutive_failures += 1
+                if consecutive_failures >= 5:
+                    logger.critical(f"Heartbeat failed 5 times consecutively for {self.step_run_id}. Exiting heartbeat thread.")
+                    break
 
     def stop(self):
         self.stop_event.set()
@@ -300,52 +330,39 @@ Return ONLY valid JSON:
                 
                 span.set_attribute("eval.total_score", score)
                 span.set_attribute("eval.passed", score >= 0.8)
-                span.set_attribute("eval.judge_model_version", "gpt-4o-mini-2024-07-18")
+                span.set_attribute("eval.judge_model", "gpt-4o-mini-2024-07-18")
+                span.set_attribute("eval.scorer.llm_judge.score", score)
                 
                 return score, reasoning
             except Exception as e:
                 logger.error(f"LLM judge failed: {e}")
                 return 0.0, f"Judge error: {str(e)}"
 
-    def handle_step_failure(self, conn, step_run_id: str, error: Exception, step_run_data: Dict[str, Any]):
+    def handle_step_failure(self, conn, step_run_id: str, error: Exception, step_run_data: Dict[str, Any]) -> bool:
         """
-        Applies retry policies to set step to pending (backoff delay) or marks run failed.
+        Applies retry policies. Returns True if retryable, False if HARD_FAIL.
+        Always sets status='failed' locally; orchestrator creates retry rows.
         """
         retry_policy = step_run_data.get("retry_policy") or {}
         retry_count = step_run_data.get("retry_count", 0)
         max_attempts = retry_policy.get("max_attempts", 3)
 
-        if retry_count + 1 < max_attempts:
-            initial_interval = retry_policy.get("initial_interval_seconds", 2.0)
-            backoff_rate = retry_policy.get("backoff_rate", 2.0)
-            max_interval = retry_policy.get("max_interval_seconds", 30.0)
+        can_retry = False
+        if _is_retryable_error(error, retry_policy):
+            if retry_count + 1 < max_attempts:
+                can_retry = True
 
-            delay = initial_interval * (backoff_rate ** retry_count)
-            delay = min(delay, max_interval)
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE step_runs
+                SET status = 'failed',
+                    error_message = %s,
+                    error_type = %s,
+                    completed_at = NOW()
+                WHERE id = %s;
+            """, (str(error), type(error).__name__, step_run_id))
 
-            next_retry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delay)
-
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE step_runs
-                    SET status = 'pending',
-                        retry_count = retry_count + 1,
-                        next_retry_at = %s,
-                        error_message = %s,
-                        error_type = %s
-                    WHERE id = %s;
-                """, (next_retry, str(error), type(error).__name__, step_run_id))
-        else:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE step_runs
-                    SET status = 'failed',
-                        error_message = %s,
-                        error_type = %s,
-                        completed_at = NOW()
-                    WHERE id = %s;
-                """, (str(error), type(error).__name__, step_run_id))
-
+            if not can_retry:
                 cur.execute("""
                     UPDATE workflow_runs
                     SET status = 'failed',
@@ -356,6 +373,8 @@ Return ONLY valid JSON:
                     f"Step {step_run_data.get('step_name')} failed: {str(error)}",
                     step_run_data.get("workflow_run_id")
                 ))
+
+        return can_retry
 
     def run_step_run(
         self,
@@ -386,6 +405,38 @@ Return ONLY valid JSON:
             tenant_id = step_data["tenant_id"]
             input_payload = step_data["input_payload"]
 
+            # Fetch workflow_name and workflow_version from workflow_runs table
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT workflow_name, workflow_version FROM workflow_runs WHERE id = %s;",
+                    (workflow_run_id,)
+                )
+                wf_row = cur.fetchone()
+                workflow_name = wf_row[0] if wf_row else "unknown"
+                workflow_version = wf_row[1] if wf_row else "1.0.0"
+
+            # Trace Context Propagation extraction
+            traceparent = None
+            if input_payload and isinstance(input_payload, dict):
+                traceparent = input_payload.get("traceparent")
+                if not traceparent:
+                    traceparent = input_payload.get("_otel_context", {}).get("traceparent")
+                if not traceparent:
+                    traceparent = input_payload.get("inputs", {}).get("_otel_context", {}).get("traceparent")
+
+            if not traceparent:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT input_payload FROM workflow_runs WHERE id = %s;", (workflow_run_id,))
+                        wf_row_ctx = cur.fetchone()
+                        if wf_row_ctx and wf_row_ctx[0] and isinstance(wf_row_ctx[0], dict):
+                            traceparent = wf_row_ctx[0].get("_otel_context", {}).get("traceparent")
+                except Exception as e:
+                    logger.warning(f"Failed to fetch workflow_run OTel context: {e}")
+
+            parent_carrier = {"traceparent": traceparent} if traceparent else None
+            step_start_time = time.time()
+
             # Initialize heartbeat lock key if Redis is available
             redis_lock_key = f"bull:{queue_name}:{job_id}:lock" if queue_name and job_id else None
             
@@ -400,9 +451,13 @@ Return ONLY valid JSON:
             )
             heartbeat.start()
 
+            # Initialize step OTel/metrics token and cost fields
+            input_tokens = 0
+            output_tokens = 0
+            cost_usd = 0.0
+
             try:
-                # 1. Open OTel step trace span
-                # We can load the parent trace if it exists in the payload, but default to context
+                # 1. Open OTel step trace span with the parent context carrier
                 with trace_step_run(
                     workflow_run_id=workflow_run_id,
                     step_run_id=step_run_id,
@@ -410,7 +465,8 @@ Return ONLY valid JSON:
                     step_type=step_type,
                     step_index=step_index,
                     attempt=attempt,
-                    tenant_id=tenant_id
+                    tenant_id=tenant_id,
+                    parent_carrier=parent_carrier
                 ) as step_span:
                     
                     # 2. Get last checkpoint if resuming
@@ -434,26 +490,76 @@ Return ONLY valid JSON:
                         
                         # Execute LLM call
                         messages = [{"role": "user", "content": rendered_prompt}]
+                        llm_start = time.time()
                         llm_result = self.llm_client.chat_completion(
                             model=model,
                             messages=messages,
                             temperature=temperature
                         )
+                        llm_duration = time.time() - llm_start
                         
+                        input_tokens = llm_result["input_tokens"]
+                        output_tokens = llm_result["output_tokens"]
+                        cost_usd = llm_result["cost_usd"]
+                        response_model = llm_result["model"]
+                        inferred_provider = llm_result["provider"]
+
+                        # Emit Prometheus counters and histograms
+                        from duror_worker.metrics import (
+                            WORKFLOW_INPUT_TOKENS,
+                            WORKFLOW_OUTPUT_TOKENS,
+                            WORKFLOW_TOKEN_COST_USD,
+                            LLM_CALL_DURATION
+                        )
+                        try:
+                            LLM_CALL_DURATION.labels(
+                                workflow_name=workflow_name,
+                                step_name=step_name,
+                                model=response_model,
+                                provider=inferred_provider,
+                                tenant_id=tenant_id
+                            ).observe(llm_duration)
+
+                            WORKFLOW_INPUT_TOKENS.labels(
+                                workflow_name=workflow_name,
+                                workflow_version=workflow_version,
+                                model=response_model,
+                                provider=inferred_provider,
+                                tenant_id=tenant_id
+                            ).inc(input_tokens)
+
+                            WORKFLOW_OUTPUT_TOKENS.labels(
+                                workflow_name=workflow_name,
+                                workflow_version=workflow_version,
+                                model=response_model,
+                                provider=inferred_provider,
+                                tenant_id=tenant_id
+                            ).inc(output_tokens)
+
+                            WORKFLOW_TOKEN_COST_USD.labels(
+                                workflow_name=workflow_name,
+                                workflow_version=workflow_version,
+                                model=response_model,
+                                provider=inferred_provider,
+                                tenant_id=tenant_id
+                            ).inc(cost_usd)
+                        except Exception as met_err:
+                            logger.warning(f"Failed to record LLM metrics: {met_err}")
+
                         step_output = {
                             "response": llm_result["content"],
-                            "cost_usd": llm_result["cost_usd"],
+                            "cost_usd": cost_usd,
                             "usage": {
-                                "input_tokens": llm_result["input_tokens"],
-                                "output_tokens": llm_result["output_tokens"]
+                                "input_tokens": input_tokens,
+                                "output_tokens": output_tokens
                             }
                         }
                         
                         # Set OTel span attributes for LLM step usage
-                        step_span.set_attribute("step.input_tokens", llm_result["input_tokens"])
-                        step_span.set_attribute("step.output_tokens", llm_result["output_tokens"])
+                        step_span.set_attribute("step.input_tokens", input_tokens)
+                        step_span.set_attribute("step.output_tokens", output_tokens)
                         step_span.set_attribute("step.total_tokens", llm_result["total_tokens"])
-                        step_span.set_attribute("step.cost_usd", llm_result["cost_usd"])
+                        step_span.set_attribute("step.cost_usd", cost_usd)
 
                     elif step_type == "tool_step":
                         tool_identifier = input_payload.get("tool_identifier")
@@ -468,6 +574,8 @@ Return ONLY valid JSON:
                         
                         tool_key = f"{workflow_run_id}:{step_run_id}:{tool_identifier}:1"
                         
+                        from duror_worker.telemetry import trace_tool_call
+                        
                         # Check checkpoint cache for read-only tools
                         cached_result = None
                         if checkpoint and classification in (ToolClassification.DETERMINISTIC_READ, ToolClassification.NONDETERMINISTIC_READ):
@@ -475,38 +583,74 @@ Return ONLY valid JSON:
                         
                         # If cached deterministic or we are resuming a non-deterministic read
                         if cached_result and (classification == ToolClassification.DETERMINISTIC_READ or claim_status == "resumed"):
-                            tool_result = cached_result
-                            logger.info(f"Tool {tool_identifier} short-circuited using cached result")
+                            with trace_tool_call(
+                                tool_name=tool_identifier,
+                                classification=classification.value if hasattr(classification, "value") else str(classification),
+                                cache_hit=True
+                            ) as tool_span:
+                                tool_result = cached_result
+                                logger.info(f"Tool {tool_identifier} short-circuited using cached result")
                         else:
-                            # If side-effecting, apply Outbox Pattern
-                            if classification == ToolClassification.SIDE_EFFECTING:
-                                outbox_id, invocation_id, ext_key = prepare_outbox(
-                                    conn, step_run_id, workflow_run_id, tool_identifier, classification, rendered_args, 1, tenant_id
-                                )
-                                conn.commit() # Outbox row committed BEFORE external API call
-                                
-                                # Add the idempotency key to headers for HTTP calls
-                                if tool_identifier in ("http_post", "http_get"):
-                                    headers = rendered_args.get("headers", {}) or {}
-                                    headers["X-Idempotency-Key"] = ext_key
-                                    rendered_args["headers"] = headers
-                                
-                                try:
+                            # HTTP URLs check for CLIENT kind tracing
+                            http_url = rendered_args.get("url") if tool_identifier in ("http_post", "http_get") else None
+                            http_method = rendered_args.get("method", "GET") if http_url else None
+                            
+                            with trace_tool_call(
+                                tool_name=tool_identifier,
+                                classification=classification.value if hasattr(classification, "value") else str(classification),
+                                http_url=http_url,
+                                http_method=http_method,
+                                cache_hit=False
+                            ) as tool_span:
+                                # If side-effecting, apply Outbox Pattern
+                                if classification == ToolClassification.SIDE_EFFECTING:
+                                    ext_key = f"ext:{workflow_run_id}:{step_run_id}:{tool_identifier}:1"
+                                    
+                                    # Query existing tool invocation status
+                                    with conn.cursor() as cur:
+                                        cur.execute("""
+                                            SELECT status, output_payload FROM tool_invocations
+                                            WHERE tool_idempotency_key = %s;
+                                        """, (ext_key,))
+                                        ti_row = cur.fetchone()
+
+                                    if ti_row and ti_row[0] == 'completed':
+                                        tool_result = ti_row[1]
+                                        logger.info(f"Side-effecting tool {tool_identifier} already completed in previous attempt. Reusing cached result.")
+                                    else:
+                                        outbox_id, invocation_id, ext_key = prepare_outbox(
+                                            conn, step_run_id, workflow_run_id, tool_identifier, classification, rendered_args, 1, tenant_id
+                                        )
+                                        conn.commit() # Outbox row committed BEFORE external API call
+                                        
+                                        # Add the idempotency key to headers for HTTP calls
+                                        if tool_identifier in ("http_post", "http_get"):
+                                            headers = rendered_args.get("headers", {}) or {}
+                                            headers["X-Idempotency-Key"] = ext_key
+                                            rendered_args["headers"] = headers
+                                        
+                                        try:
+                                            tool_result = tool_registry.execute(tool_identifier, **rendered_args)
+                                            if isinstance(tool_result, dict) and "error" in tool_result:
+                                                raise Exception(tool_result["error"])
+                                                
+                                            complete_outbox(conn, outbox_id, invocation_id, tool_result)
+                                            conn.commit()
+                                        except Exception as tool_err:
+                                            fail_outbox(conn, outbox_id, invocation_id, str(tool_err))
+                                            conn.commit()
+                                            raise tool_err
+                                else:
+                                    # Normal execution for non-side-effecting read tools
                                     tool_result = tool_registry.execute(tool_identifier, **rendered_args)
                                     if isinstance(tool_result, dict) and "error" in tool_result:
                                         raise Exception(tool_result["error"])
                                         
-                                    complete_outbox(conn, outbox_id, invocation_id, tool_result)
-                                    conn.commit()
-                                except Exception as tool_err:
-                                    fail_outbox(conn, outbox_id, invocation_id, str(tool_err))
-                                    conn.commit()
-                                    raise tool_err
-                            else:
-                                # Normal execution for non-side-effecting read tools
-                                tool_result = tool_registry.execute(tool_identifier, **rendered_args)
-                                if isinstance(tool_result, dict) and "error" in tool_result:
-                                    raise Exception(tool_result["error"])
+                                # Set HTTP status code if present in response
+                                if isinstance(tool_result, dict):
+                                    status_code = tool_result.get("status_code") or tool_result.get("status")
+                                    if status_code:
+                                        tool_span.set_attribute("http.status_code", status_code)
                                     
                         step_output = {"result": tool_result}
 
@@ -568,8 +712,16 @@ Return ONLY valid JSON:
                         next_step_index=next_step_index,
                         tenant_id=tenant_id
                     )
-                    
-                    # If there's an evaluation, update it inside the same connection before commit
+                    # Update eval details, tokens, and cost inside the same transaction
+                    with conn.cursor() as cur:
+                        cur.execute("""
+                            UPDATE step_runs
+                            SET input_tokens = %s,
+                                output_tokens = %s,
+                                cost_usd = %s
+                            WHERE id = %s;
+                        """, (input_tokens, output_tokens, cost_usd, step_run_id))
+                        
                     if eval_score is not None:
                         with conn.cursor() as cur:
                             cur.execute("""
@@ -582,6 +734,42 @@ Return ONLY valid JSON:
                     conn.commit()
                     logger.info(f"Successfully completed step_run {step_run_id}")
                     
+                    # Record step completed metric
+                    try:
+                        from duror_worker.metrics import STEP_DURATION
+                        STEP_DURATION.labels(
+                            workflow_name=workflow_name,
+                            step_name=step_name,
+                            step_type=step_type,
+                            tenant_id=tenant_id,
+                            outcome="completed"
+                        ).observe(time.time() - step_start_time)
+                    except Exception as met_err:
+                        logger.warning(f"Failed to record step completion metrics: {met_err}")
+                    
+                    # Notify orchestrator of completion to advance workflow
+                    orchestrator_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:3000")
+                    try:
+                        import urllib.request
+                        import json as _json
+                        complete_payload = _json.dumps({
+                            "output_payload": step_output,
+                            "memory_summary": checkpoint_data["memory_summary"],
+                            "memory_variables": checkpoint_data["memory_variables"],
+                            "pending_tool_results": checkpoint_data["pending_tool_results"],
+                            "recent_messages": checkpoint_data["recent_messages"],
+                            "checkpoint_reason": checkpoint_data["checkpoint_reason"]
+                        }).encode("utf-8")
+                        complete_req = urllib.request.Request(
+                            f"{orchestrator_url}/workflows/{workflow_run_id}/steps/{step_run_id}/complete",
+                            data=complete_payload,
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        urllib.request.urlopen(complete_req, timeout=5)
+                    except Exception as notify_err:
+                        logger.warning(f"Failed to notify orchestrator of step completion: {notify_err}")
+
                     # If this is the last step or there are no more steps, set workflow run to completed
                     if not next_step_name or next_step_name == "":
                         with conn.cursor() as cur:
@@ -599,10 +787,53 @@ Return ONLY valid JSON:
             except Exception as execution_err:
                 conn.rollback()
                 logger.error(f"Error executing step_run {step_run_id}: {execution_err}")
-                
-                # Transactional update of failure and retry calculation
-                self.handle_step_failure(conn, step_run_id, execution_err, step_data)
+
+                # Mark step failed locally and check retryability
+                can_retry = self.handle_step_failure(conn, step_run_id, execution_err, step_data)
                 conn.commit()
+
+                # Record step failed metric and retry metric
+                try:
+                    from duror_worker.metrics import STEP_DURATION, STEP_RETRIES
+                    STEP_DURATION.labels(
+                        workflow_name=workflow_name,
+                        step_name=step_name,
+                        step_type=step_type,
+                        tenant_id=tenant_id,
+                        outcome="failed"
+                    ).observe(time.time() - step_start_time)
+                    
+                    if can_retry:
+                        STEP_RETRIES.labels(
+                            workflow_name=workflow_name,
+                            step_name=step_name,
+                            step_type=step_type,
+                            error_type=type(execution_err).__name__,
+                            tenant_id=tenant_id
+                        ).inc()
+                except Exception as met_err:
+                    logger.warning(f"Failed to record step failure metrics: {met_err}")
+
+                # Notify orchestrator to trigger runTransition (creates retry step_run if can_retry)
+                orchestrator_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:3000")
+                try:
+                    import urllib.request
+                    import json as _json
+                    fail_payload = _json.dumps({
+                        "message": str(execution_err),
+                        "type": type(execution_err).__name__,
+                        "can_retry": can_retry
+                    }).encode("utf-8")
+                    fail_req = urllib.request.Request(
+                        f"{orchestrator_url}/workflows/{workflow_run_id}/steps/{step_run_id}/fail",
+                        data=fail_payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    urllib.request.urlopen(fail_req, timeout=5)
+                except Exception as notify_err:
+                    logger.warning(f"Failed to notify orchestrator of step failure: {notify_err}")
+
                 raise execution_err
             finally:
                 # Always stop the heartbeat thread

@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from typing import Dict, Any, Generator, Optional
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry.trace import Span, SpanKind
@@ -18,12 +17,13 @@ provider = TracerProvider(
     })
 )
 
-otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
 if otlp_endpoint:
     try:
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
         exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
-        processor = BatchSpanProcessor(exporter)
+        processor = SimpleSpanProcessor(exporter)
         provider.add_span_processor(processor)
     except Exception as e:
         print(f"Failed to initialize OTLP gRPC exporter: {e}. Falling back to console/none exporter.")
@@ -116,16 +116,28 @@ def trace_tool_call(
     tool_name: str,
     net_peer_name: Optional[str] = None,
     http_method: Optional[str] = None,
-    http_url: Optional[str] = None
+    http_url: Optional[str] = None,
+    classification: Optional[str] = None,
+    cache_hit: bool = False
 ) -> Generator[Span, None, None]:
     """
     Context manager for tool calls.
     """
     span_name = f"tool_call:{tool_name}"
+    span_kind = SpanKind.CLIENT if http_url else SpanKind.INTERNAL
+    
+    import time
+    start_time = time.time()
+    
     with tracer.start_as_current_span(
         name=span_name,
-        kind=SpanKind.CLIENT
+        kind=span_kind
     ) as span:
+        span.set_attribute("tool.name", tool_name)
+        if classification:
+            span.set_attribute("tool.classification", classification)
+        span.set_attribute("tool.cache_hit", cache_hit)
+        
         span.set_attribute("service.name", "http-client" if http_url else "duror-tool")
         span.set_attribute("service.namespace", "duror")
         
@@ -137,7 +149,15 @@ def trace_tool_call(
             span.set_attribute("http.url", http_url)
             span.set_attribute("http.scheme", http_url.split("://")[0] if "://" in http_url else "http")
             
-        yield span
+        try:
+            yield span
+        except Exception as e:
+            span.record_exception(e)
+            span.set_status(trace.StatusCode.ERROR, f"Tool {tool_name} failed: {str(e)}")
+            raise
+        finally:
+            duration_ms = int((time.time() - start_time) * 1000)
+            span.set_attribute("tool.duration_ms", duration_ms)
 
 @contextmanager
 def trace_eval_span(
