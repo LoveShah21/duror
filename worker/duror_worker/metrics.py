@@ -68,6 +68,29 @@ if _PROMETHEUS_AVAILABLE:
         'Total step execution retry attempts',
         ['workflow_name', 'step_name', 'step_type', 'error_type', 'tenant_id']
     )
+
+    # 8. duror_eval_score (histogram)
+    EVAL_SCORE = Histogram(
+        'duror_eval_score',
+        'Weighted eval score from EvalResult',
+        ['workflow_name', 'step_name', 'eval_suite_name', 'tenant_id'],
+        buckets=[0.0, 0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]
+    )
+
+    # 9. duror_eval_judge_variance (histogram)
+    EVAL_JUDGE_VARIANCE = Histogram(
+        'duror_eval_judge_variance',
+        'Variance of LLM judge scores across multiple runs',
+        ['workflow_name', 'step_name', 'eval_suite_name', 'tenant_id'],
+        buckets=[0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5]
+    )
+
+    # 10. duror_eval_errors_total (counter)
+    EVAL_ERRORS = Counter(
+        'duror_eval_errors_total',
+        'Total evaluation execution errors',
+        ['workflow_name', 'step_name', 'error_type', 'tenant_id']
+    )
 else:
     # No-op stubs so import always works
     class _NoOpMetric:
@@ -85,6 +108,9 @@ else:
     WORKFLOW_TOKEN_COST_USD = _NoOpMetric()
     OUTBOX_DEAD_LETTERS = _NoOpMetric()
     STEP_RETRIES = _NoOpMetric()
+    EVAL_SCORE = _NoOpMetric()
+    EVAL_JUDGE_VARIANCE = _NoOpMetric()
+    EVAL_ERRORS = _NoOpMetric()
 
     # Pre-register dead letter counter to appear in metrics even if 0
     # Since _PROMETHEUS_AVAILABLE is false, we don't need real registration.

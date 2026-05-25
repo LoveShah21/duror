@@ -73,6 +73,8 @@ class LlmClient:
         max_tokens: Optional[int] = None,
         top_p: Optional[float] = None,
         provider: Optional[str] = None,
+        seed: Optional[int] = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Execute a chat completion call with OpenTelemetry tracing and cost estimation.
@@ -118,6 +120,10 @@ class LlmClient:
                 kwargs["max_tokens"] = max_tokens
             if top_p is not None:
                 kwargs["top_p"] = top_p
+            if seed is not None:
+                kwargs["seed"] = seed
+            if response_format is not None:
+                kwargs["response_format"] = response_format
 
             try:
                 response = self.client.chat.completions.create(**kwargs)

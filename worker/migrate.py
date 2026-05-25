@@ -132,6 +132,32 @@ def migrate():
     else:
         print("Migration V11 already applied.")
 
+    # Check if V12 migration is already applied
+    cur.execute("""
+        SELECT EXISTS (
+            SELECT FROM information_schema.columns 
+            WHERE table_name = 'step_runs' AND column_name = 'eval_passed'
+        );
+    """)
+    exists_v12 = cur.fetchone()[0]
+    
+    if not exists_v12:
+        print("Applying migration V12...")
+        migration_path = os.path.join(os.path.dirname(__file__), "../migrations/V12__add_eval_columns_to_step_runs.sql")
+        with open(migration_path, "r") as f:
+            sql = f.read()
+            
+        try:
+            cur.execute(sql)
+            conn.commit()
+            print("Migration V12 applied successfully.")
+        except Exception as e:
+            conn.rollback()
+            print(f"Error applying migration V12: {e}")
+            raise e
+    else:
+        print("Migration V12 already applied.")
+
     conn.close()
 
 if __name__ == "__main__":

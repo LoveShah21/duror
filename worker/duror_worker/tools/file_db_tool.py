@@ -84,3 +84,22 @@ def crash_once(flag_path: str) -> Dict[str, Any]:
             f.write("crashed")
         os._exit(1)
 
+@tool_registry.register("refund_classifier", default_classification=ToolClassification.DETERMINISTIC_READ)
+def refund_classifier(reason: str, amount: float) -> Dict[str, Any]:
+    """Classify refund requests."""
+    classification = "small"
+    requires_approval = False
+    
+    if float(amount) > 200.0:
+        classification = "large"
+        requires_approval = True
+    elif reason == "fraud":
+        classification = "large"
+        requires_approval = True
+        
+    return {
+        "classification": classification,
+        "requires_human_approval": requires_approval,
+        "confidence": 0.95
+    }
+

@@ -733,6 +733,59 @@ Return ONLY valid JSON:
                     
                     conn.commit()
                     logger.info(f"Successfully completed step_run {step_run_id}")
+
+                    # Trigger online evaluation sampler
+                    try:
+                        import os
+                        import threading
+                        from duror_worker.eval.sampler import OnlineEvalSampler, StepRun, StepStatus
+                        from duror_worker.eval.suite import EvalSuite
+
+                        suite_path = None
+                        possible_paths = [
+                            f"e:/duror/.evals/{workflow_name}_v1.yaml",
+                            f"e:/duror/.evals/{workflow_name}.yaml",
+                            f"../.evals/{workflow_name}_v1.yaml",
+                            f"../.evals/{workflow_name}.yaml",
+                            f".evals/{workflow_name}_v1.yaml",
+                            f".evals/{workflow_name}.yaml",
+                        ]
+                        for p in possible_paths:
+                            if os.path.exists(p):
+                                suite_path = p
+                                break
+
+                        if not suite_path:
+                            for d in ["e:/duror/.evals", "../.evals", ".evals"]:
+                                if os.path.isdir(d):
+                                    for f_name in os.listdir(d):
+                                        if f_name.endswith(".yaml") or f_name.endswith(".yml"):
+                                            suite_path = os.path.join(d, f_name)
+                                            break
+                                    if suite_path:
+                                        break
+
+                        if suite_path:
+                            suite = EvalSuite.from_yaml(suite_path)
+                            sampler = OnlineEvalSampler(self.db_url)
+                            step_run = StepRun(
+                                id=step_run_id,
+                                workflow_run_id=workflow_run_id,
+                                step_name=step_name,
+                                step_type=step_type,
+                                step_index=step_index,
+                                status=StepStatus.COMPLETED,
+                                input_payload=input_payload,
+                                output_payload=step_output,
+                                tenant_id=tenant_id
+                            )
+                            threading.Thread(
+                                target=sampler.eval_and_store,
+                                args=(step_run, suite, workflow_name),
+                                daemon=True
+                            ).start()
+                    except Exception as eval_err:
+                        logger.error(f"Failed to trigger success online eval sampler: {eval_err}")
                     
                     # Record step completed metric
                     try:
@@ -791,6 +844,59 @@ Return ONLY valid JSON:
                 # Mark step failed locally and check retryability
                 can_retry = self.handle_step_failure(conn, step_run_id, execution_err, step_data)
                 conn.commit()
+
+                # Trigger online evaluation sampler for failed steps
+                try:
+                    import os
+                    import threading
+                    from duror_worker.eval.sampler import OnlineEvalSampler, StepRun, StepStatus
+                    from duror_worker.eval.suite import EvalSuite
+
+                    suite_path = None
+                    possible_paths = [
+                        f"e:/duror/.evals/{workflow_name}_v1.yaml",
+                        f"e:/duror/.evals/{workflow_name}.yaml",
+                        f"../.evals/{workflow_name}_v1.yaml",
+                        f"../.evals/{workflow_name}.yaml",
+                        f".evals/{workflow_name}_v1.yaml",
+                        f".evals/{workflow_name}.yaml",
+                    ]
+                    for p in possible_paths:
+                        if os.path.exists(p):
+                            suite_path = p
+                            break
+
+                    if not suite_path:
+                        for d in ["e:/duror/.evals", "../.evals", ".evals"]:
+                            if os.path.isdir(d):
+                                for f_name in os.listdir(d):
+                                    if f_name.endswith(".yaml") or f_name.endswith(".yml"):
+                                        suite_path = os.path.join(d, f_name)
+                                        break
+                                if suite_path:
+                                    break
+
+                    if suite_path:
+                        suite = EvalSuite.from_yaml(suite_path)
+                        sampler = OnlineEvalSampler(self.db_url)
+                        step_run = StepRun(
+                            id=step_run_id,
+                            workflow_run_id=workflow_run_id,
+                            step_name=step_name,
+                            step_type=step_type,
+                            step_index=step_index,
+                            status=StepStatus.FAILED,
+                            input_payload=input_payload,
+                            output_payload={},
+                            tenant_id=tenant_id
+                        )
+                        threading.Thread(
+                            target=sampler.eval_and_store,
+                            args=(step_run, suite, workflow_name),
+                            daemon=True
+                        ).start()
+                except Exception as eval_err:
+                    logger.error(f"Failed to trigger failure online eval sampler: {eval_err}")
 
                 # Record step failed metric and retry metric
                 try:

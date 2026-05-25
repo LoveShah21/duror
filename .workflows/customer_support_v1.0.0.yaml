@@ -1,0 +1,19 @@
+version: "1.0.0"
+name: "customer_support_escalation"
+defaults:
+  retry_policy:
+    max_attempts: 3
+    initial_interval_seconds: 2
+    backoff_rate: 2
+    max_interval_seconds: 10
+  timeout_seconds: 30
+checkpoint_policy:
+  mode: "all_steps"
+steps:
+  - name: "classify_refund_request"
+    type: "tool_step"
+    checkpoint_boundary: true
+    tool_identifier: "refund_classifier"
+    arguments:
+      reason: "{{inputs.reason}}"
+      amount: "{{inputs.refund_amount}}"
