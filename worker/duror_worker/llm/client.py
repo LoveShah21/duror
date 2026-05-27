@@ -1,5 +1,7 @@
 import os
 import yaml
+import time
+import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from openai import OpenAI
@@ -126,7 +128,95 @@ class LlmClient:
                 kwargs["response_format"] = response_format
 
             try:
-                response = self.client.chat.completions.create(**kwargs)
+                if model == "mock-gpt-4o-mini" or model.startswith("mock-"):
+                    import random
+                    import re
+                    # Sleep 50-200ms to simulate real latency
+                    time.sleep(random.uniform(0.05, 0.20))
+                    
+                    class MockChoice:
+                        class MockMessage:
+                            def __init__(self, content):
+                                self.role = "assistant"
+                                self.content = content
+                        def __init__(self, content):
+                            self.message = self.MockMessage(content)
+                            self.finish_reason = "stop"
+                            self.index = 0
+
+                    class MockUsage:
+                        def __init__(self):
+                            self.prompt_tokens = 15
+                            self.completion_tokens = 20
+                            self.total_tokens = 35
+
+                    prompt_content = messages[-1]["content"]
+                    is_judge_call = "Criteria" in prompt_content or "evaluator" in prompt_content or "score" in prompt_content
+
+                    if is_judge_call:
+                        # Extract benchmark index if present
+                        benchmark_idx = None
+                        match = re.search(r'(?:benchmark_index|index)":?\s*(\d+)', prompt_content, re.IGNORECASE)
+                        if match:
+                            benchmark_idx = int(match.group(1))
+                        else:
+                            match = re.search(r'(?:benchmark_index|index):\s*(\d+)', prompt_content, re.IGNORECASE)
+                            if match:
+                                benchmark_idx = int(match.group(1))
+                        
+                        # If benchmark_index % 200 == 0, make it flaky (non-consensus)
+                        if benchmark_idx is not None and benchmark_idx % 200 == 0:
+                            # Alternate scores to trigger non-consensus (range > 0.15)
+                            # LLM Judge does 3 runs, seeds will be different.
+                            score = 0.9 if (seed or 0) % 2 == 0 else 0.4
+                            try:
+                                import redis
+                                r = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379"))
+                                r.incr("duror:benchmark:flaky_eval_count")
+                            except Exception:
+                                pass
+                        else:
+                            score = 0.95
+                        
+                        content_str = json.dumps({
+                            "score": score,
+                            "reasoning": f"Mock evaluator consensus score of {score}",
+                            "flags": []
+                        })
+                    else:
+                        benchmark_idx = None
+                        match = re.search(r'(?:benchmark_index|index)":?\s*(\d+)', prompt_content, re.IGNORECASE)
+                        if match:
+                            benchmark_idx = int(match.group(1))
+                        else:
+                            match = re.search(r'(?:benchmark_index|index):\s*(\d+)', prompt_content, re.IGNORECASE)
+                            if match:
+                                benchmark_idx = int(match.group(1))
+
+                        if "Summarize" in prompt_content and benchmark_idx is not None and benchmark_idx % 100 == 0:
+                            import signal
+                            import sys
+                            print(f"[CHAOS] Worker PID {os.getpid()} self-killing (SIGKILL) mid-step-2 for benchmark_index {benchmark_idx}", flush=True)
+                            # Flush all outputs before terminating
+                            sys.stdout.flush()
+                            sys.stderr.flush()
+                            os.kill(os.getpid(), signal.SIGKILL)
+                            sys.exit(1) # fallback
+
+                        content_str = "positive" if "Classify" in prompt_content else "Summarized content from mock gpt-4o-mini."
+
+                    class MockResponse:
+                        def __init__(self):
+                            self.id = "chatcmpl-mock-12345"
+                            self.object = "chat.completion"
+                            self.created = int(time.time())
+                            self.model = model
+                            self.choices = [MockChoice(content_str)]
+                            self.usage = MockUsage()
+                    
+                    response = MockResponse()
+                else:
+                    response = self.client.chat.completions.create(**kwargs)
             except Exception as e:
                 span.record_exception(e)
                 raise e

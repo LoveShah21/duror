@@ -63,6 +63,23 @@ def poll_and_run(db_url: str, executor: WorkflowExecutor, outbox_runner: OutboxR
             logger.error(f"Error in worker main loop: {e}")
             time.sleep(poll_interval * 2)
 
+def prune_prompt_cache_loop(db_url: str):
+    logger.info("Background prompt cache pruning thread started.")
+    while True:
+        try:
+            conn = psycopg2.connect(db_url)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM prompt_cache WHERE expires_at < NOW();")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.error(f"Error in background prompt cache pruning: {e}")
+        # Sleep for an hour
+        time.sleep(3600)
+
 def main():
     parser = argparse.ArgumentParser(description="Duror Worker Process")
     parser.add_argument("--db-url", default=os.getenv("DATABASE_URL"), help="PostgreSQL connection string")
@@ -92,6 +109,15 @@ def main():
     if metrics_port:
         from duror_worker.metrics import start_metrics_server
         start_metrics_server(int(metrics_port))
+
+    # Start background hourly prompt cache pruning thread
+    import threading
+    pruner_thread = threading.Thread(
+        target=prune_prompt_cache_loop,
+        args=(args.db_url,),
+        daemon=True
+    )
+    pruner_thread.start()
 
     poll_and_run(args.db_url, executor, outbox_runner, args.poll_interval)
 

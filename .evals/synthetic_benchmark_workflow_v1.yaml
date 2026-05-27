@@ -1,0 +1,37 @@
+name: synthetic_benchmark_eval_suite
+version: 1.0.0
+sampler: sample
+sample_rate: 0.1
+failure_sample_rate: 1.0
+pass_threshold: 0.8
+alert_threshold: 0.9
+
+scorers:
+  - type: llm_judge
+    weight: 1.0
+    llm_judge:
+      model: mock-gpt-4o-mini-judge
+      temperature: 0.0
+      run_count: 3
+      require_consensus: true
+      consensus_threshold: 0.15
+      prompt_template: |
+        You are an expert evaluator assessing the following agent output.
+        
+        Input: {{input_json}}
+        Agent Output: {{output_json}}
+        Task: {{task_description}}
+        Criteria: {{criteria_text}}
+        
+        Return ONLY valid JSON with keys:
+        score (0.0-1.0), reasoning (1-3 sentences), flags (array of strings)
+
+test_cases:
+  - id: tc_benchmark
+    name: Benchmark test case
+    input:
+      text: "Benchmark run text"
+    expected:
+      classification: positive
+    task_description: "Classify benchmark text"
+    criteria_text: "Verify correctness of output"

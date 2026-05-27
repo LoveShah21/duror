@@ -7,6 +7,8 @@ import threading
 import psycopg2
 import psycopg2.extras
 import jmespath
+import hashlib
+import json
 from typing import Dict, Any, Tuple, Optional, List
 import redis
 
@@ -43,6 +45,27 @@ def render_value(val: Any, context: Dict[str, Any]) -> Any:
     elif isinstance(val, list):
         return [render_value(item, context) for item in val]
     return val
+
+def clean_payload(obj: Any) -> Any:
+    """
+    Recursively removes OTel/tracing context keys and key names starting with '_'
+    from the dictionary or list to prevent cache pollution.
+    """
+    if isinstance(obj, dict):
+        return {k: clean_payload(v) for k, v in obj.items() if not k.startswith('_') and k != 'traceparent'}
+    elif isinstance(obj, list):
+        return [clean_payload(item) for item in obj]
+    return obj
+
+def compute_cache_key(workflow_version: str, step_name: str, input_payload: Dict[str, Any]) -> str:
+    """
+    Computes a SHA-256 prompt cache key based on workflow version, step name,
+    and a sorted JSON representation of the cleaned input payload.
+    """
+    cleaned = clean_payload(input_payload)
+    payload_str = json.dumps(cleaned, sort_keys=True)
+    raw_key = f"{workflow_version}:{step_name}:{payload_str}"
+    return hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
 
 def evaluate_expression(expression: str, context: Dict[str, Any]) -> bool:
     """
@@ -94,7 +117,8 @@ class HeartbeatThread(threading.Thread):
         worker_instance_id: str,
         redis_lock_key: Optional[str] = None,
         interval_seconds: float = 10.0,
-        lock_duration_ms: int = 30000
+        lock_duration_ms: int = 30000,
+        skip_heartbeat: bool = False
     ):
         super().__init__(daemon=True)
         self.db_url = db_url
@@ -105,9 +129,14 @@ class HeartbeatThread(threading.Thread):
         self.redis_lock_key = redis_lock_key
         self.interval_seconds = interval_seconds
         self.lock_duration_ms = lock_duration_ms
+        self.skip_heartbeat = skip_heartbeat
         self.stop_event = threading.Event()
 
     def run(self):
+        if self.skip_heartbeat:
+            logger.info(f"Heartbeat updates skipped for step {self.step_run_id} (timeout simulation)")
+            return
+
         r_client = None
         if self.redis_url and self.redis_lock_key:
             try:
@@ -441,13 +470,16 @@ Return ONLY valid JSON:
             redis_lock_key = f"bull:{queue_name}:{job_id}:lock" if queue_name and job_id else None
             
             # Start background heartbeat thread
+            arguments = input_payload.get("arguments", {}) or {}
+            skip_heartbeat = arguments.get("simulate_timeout") is True
             heartbeat = HeartbeatThread(
                 db_url=self.db_url,
                 redis_url=self.redis_url,
                 step_run_id=step_run_id,
                 worker_id=self.worker_id,
                 worker_instance_id=self.worker_instance_id,
-                redis_lock_key=redis_lock_key
+                redis_lock_key=redis_lock_key,
+                skip_heartbeat=skip_heartbeat
             )
             heartbeat.start()
 
@@ -479,87 +511,180 @@ Return ONLY valid JSON:
 
                     # Execute the step based on type
                     step_output = {}
-                    
                     if step_type == "llm_step":
                         model = input_payload.get("model", "gpt-4o-mini")
                         prompt_template = input_payload.get("prompt", "")
                         temperature = input_payload.get("temperature", 0.7)
                         
-                        # Render template variables using JMESPath context
-                        rendered_prompt = render_template(prompt_template, context)
+                        # 1. Compute cache key
+                        cache_key = compute_cache_key(workflow_version, step_name, input_payload)
                         
-                        # Execute LLM call
-                        messages = [{"role": "user", "content": rendered_prompt}]
-                        llm_start = time.time()
-                        llm_result = self.llm_client.chat_completion(
-                            model=model,
-                            messages=messages,
-                            temperature=temperature
-                        )
-                        llm_duration = time.time() - llm_start
-                        
-                        input_tokens = llm_result["input_tokens"]
-                        output_tokens = llm_result["output_tokens"]
-                        cost_usd = llm_result["cost_usd"]
-                        response_model = llm_result["model"]
-                        inferred_provider = llm_result["provider"]
+                        # 2. Check cache
+                        cached_row = None
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT id, model, input_tokens, output_tokens, response, cost_usd FROM prompt_cache WHERE cache_key = %s AND expires_at > NOW();",
+                                (cache_key,)
+                            )
+                            cached_row = cur.fetchone()
+                            
+                        if cached_row:
+                            cached_id, cached_model, cached_in_tokens, cached_out_tokens, cached_resp, cached_cost = cached_row
+                            
+                            # Increment hit count in DB
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    "UPDATE prompt_cache SET hit_count = hit_count + 1 WHERE id = %s;",
+                                    (cached_id,)
+                                )
+                            
+                            # Record Prometheus Metrics for hit
+                            from duror_worker.metrics import PROMPT_CACHE_HITS, PROMPT_CACHE_COST_SAVED
+                            try:
+                                PROMPT_CACHE_HITS.labels(
+                                    workflow_name=workflow_name,
+                                    step_name=step_name,
+                                    model=cached_model,
+                                    tenant_id=tenant_id
+                                ).inc()
+                                
+                                PROMPT_CACHE_COST_SAVED.labels(
+                                    workflow_name=workflow_name,
+                                    step_name=step_name,
+                                    model=cached_model,
+                                    tenant_id=tenant_id
+                                ).inc(cached_cost)
+                            except Exception as met_err:
+                                logger.warning(f"Failed to record cache hit metrics: {met_err}")
+                                
+                            # Set OTel span attribute
+                            step_span.set_attribute("llm.cache_hit", True)
+                            step_span.set_attribute("step.input_tokens", cached_in_tokens)
+                            step_span.set_attribute("step.output_tokens", cached_out_tokens)
+                            step_span.set_attribute("step.total_tokens", cached_in_tokens + cached_out_tokens)
+                            step_span.set_attribute("step.cost_usd", 0.0)
 
-                        # Emit Prometheus counters and histograms
-                        from duror_worker.metrics import (
-                            WORKFLOW_INPUT_TOKENS,
-                            WORKFLOW_OUTPUT_TOKENS,
-                            WORKFLOW_TOKEN_COST_USD,
-                            LLM_CALL_DURATION
-                        )
-                        try:
-                            LLM_CALL_DURATION.labels(
-                                workflow_name=workflow_name,
-                                step_name=step_name,
-                                model=response_model,
-                                provider=inferred_provider,
-                                tenant_id=tenant_id
-                            ).observe(llm_duration)
-
-                            WORKFLOW_INPUT_TOKENS.labels(
-                                workflow_name=workflow_name,
-                                workflow_version=workflow_version,
-                                model=response_model,
-                                provider=inferred_provider,
-                                tenant_id=tenant_id
-                            ).inc(input_tokens)
-
-                            WORKFLOW_OUTPUT_TOKENS.labels(
-                                workflow_name=workflow_name,
-                                workflow_version=workflow_version,
-                                model=response_model,
-                                provider=inferred_provider,
-                                tenant_id=tenant_id
-                            ).inc(output_tokens)
-
-                            WORKFLOW_TOKEN_COST_USD.labels(
-                                workflow_name=workflow_name,
-                                workflow_version=workflow_version,
-                                model=response_model,
-                                provider=inferred_provider,
-                                tenant_id=tenant_id
-                            ).inc(cost_usd)
-                        except Exception as met_err:
-                            logger.warning(f"Failed to record LLM metrics: {met_err}")
-
-                        step_output = {
-                            "response": llm_result["content"],
-                            "cost_usd": cost_usd,
-                            "usage": {
-                                "input_tokens": input_tokens,
-                                "output_tokens": output_tokens
+                            input_tokens = cached_in_tokens
+                            output_tokens = cached_out_tokens
+                            cost_usd = 0.0
+                            
+                            step_output = {
+                                "response": cached_resp["content"] if "content" in cached_resp else cached_resp.get("response", ""),
+                                "cost_usd": 0.0,
+                                "usage": {
+                                    "input_tokens": cached_in_tokens,
+                                    "output_tokens": cached_out_tokens
+                                }
                             }
-                        }
-                        
-                        # Set OTel span attributes for LLM step usage
-                        step_span.set_attribute("step.input_tokens", input_tokens)
-                        step_span.set_attribute("step.output_tokens", output_tokens)
-                        step_span.set_attribute("step.total_tokens", llm_result["total_tokens"])
-                        step_span.set_attribute("step.cost_usd", cost_usd)
+                            logger.info(f"LLM Step {step_name} hit prompt cache. Reused cached response.")
+                        else:
+                            # Cache miss: render prompt and execute call
+                            rendered_prompt = render_template(prompt_template, context)
+                            messages = [{"role": "user", "content": rendered_prompt}]
+                            llm_start = time.time()
+                            llm_result = self.llm_client.chat_completion(
+                                model=model,
+                                messages=messages,
+                                temperature=temperature
+                            )
+                            llm_duration = time.time() - llm_start
+                            
+                            input_tokens = llm_result["input_tokens"]
+                            output_tokens = llm_result["output_tokens"]
+                            cost_usd = llm_result["cost_usd"]
+                            response_model = llm_result["model"]
+                            inferred_provider = llm_result["provider"]
+
+                            # Record Prometheus Metrics for cache miss
+                            from duror_worker.metrics import PROMPT_CACHE_MISSES
+                            try:
+                                PROMPT_CACHE_MISSES.labels(
+                                    workflow_name=workflow_name,
+                                    step_name=step_name,
+                                    model=response_model,
+                                    tenant_id=tenant_id
+                                ).inc()
+                            except Exception as met_err:
+                                logger.warning(f"Failed to record cache miss metric: {met_err}")
+                                
+                            # Record Prometheus metrics for LLM usage
+                            from duror_worker.metrics import (
+                                WORKFLOW_INPUT_TOKENS,
+                                WORKFLOW_OUTPUT_TOKENS,
+                                WORKFLOW_TOKEN_COST_USD,
+                                LLM_CALL_DURATION
+                            )
+                            try:
+                                LLM_CALL_DURATION.labels(
+                                    workflow_name=workflow_name,
+                                    step_name=step_name,
+                                    model=response_model,
+                                    provider=inferred_provider,
+                                    tenant_id=tenant_id
+                                ).observe(llm_duration)
+
+                                WORKFLOW_INPUT_TOKENS.labels(
+                                    workflow_name=workflow_name,
+                                    workflow_version=workflow_version,
+                                    model=response_model,
+                                    provider=inferred_provider,
+                                    tenant_id=tenant_id
+                                ).inc(input_tokens)
+
+                                WORKFLOW_OUTPUT_TOKENS.labels(
+                                    workflow_name=workflow_name,
+                                    workflow_version=workflow_version,
+                                    model=response_model,
+                                    provider=inferred_provider,
+                                    tenant_id=tenant_id
+                                ).inc(output_tokens)
+
+                                WORKFLOW_TOKEN_COST_USD.labels(
+                                    workflow_name=workflow_name,
+                                    workflow_version=workflow_version,
+                                    model=response_model,
+                                    provider=inferred_provider,
+                                    tenant_id=tenant_id
+                                ).inc(cost_usd)
+                            except Exception as met_err:
+                                logger.warning(f"Failed to record LLM metrics: {met_err}")
+
+                            # Write result to cache
+                            try:
+                                with conn.cursor() as cur:
+                                    cur.execute(
+                                        """INSERT INTO prompt_cache 
+                                           (cache_key, model, input_tokens, output_tokens, response, cost_usd, tenant_id)
+                                           VALUES (%s, %s, %s, %s, %s, %s, %s)
+                                           ON CONFLICT (cache_key) DO UPDATE 
+                                           SET hit_count = prompt_cache.hit_count + 1;""",
+                                        (
+                                            cache_key,
+                                            response_model,
+                                            input_tokens,
+                                            output_tokens,
+                                            psycopg2.extras.Json(llm_result),
+                                            cost_usd,
+                                            tenant_id
+                                        )
+                                    )
+                            except Exception as db_cache_err:
+                                logger.warning(f"Failed to insert LLM response into prompt_cache: {db_cache_err}")
+
+                            step_span.set_attribute("llm.cache_hit", False)
+                            step_span.set_attribute("step.input_tokens", input_tokens)
+                            step_span.set_attribute("step.output_tokens", output_tokens)
+                            step_span.set_attribute("step.total_tokens", llm_result["total_tokens"])
+                            step_span.set_attribute("step.cost_usd", cost_usd)
+
+                            step_output = {
+                                "response": llm_result["content"],
+                                "cost_usd": cost_usd,
+                                "usage": {
+                                    "input_tokens": input_tokens,
+                                    "output_tokens": output_tokens
+                                }
+                            }
 
                     elif step_type == "tool_step":
                         tool_identifier = input_payload.get("tool_identifier")

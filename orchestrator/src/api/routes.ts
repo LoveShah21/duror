@@ -102,11 +102,12 @@ export async function registerRoutes(fastify: FastifyInstance) {
       _otel_context: traceparent ? { traceparent } : undefined
     };
 
-    // Insert into database, including OTel trace columns
+    // Insert into database, including OTel trace columns and cost policy
     await query(
       `INSERT INTO workflow_runs (
-        id, tenant_id, workflow_name, workflow_version, status, current_step_index, input_payload, otel_trace_id, otel_span_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        id, tenant_id, workflow_name, workflow_version, status, current_step_index, input_payload, otel_trace_id, otel_span_id,
+        cost_ceiling_usd, cost_warn_at_pct, cost_exceed_action
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         workflowRunId,
         tenant_id,
@@ -116,7 +117,10 @@ export async function registerRoutes(fastify: FastifyInstance) {
         0,
         enrichedInputPayload,
         otelTraceId,
-        otelSpanId
+        otelSpanId,
+        definition.cost_policy?.ceiling_usd ?? null,
+        definition.cost_policy?.warn_at_pct ?? 0.8,
+        definition.cost_policy?.on_exceed ?? 'hard_fail'
       ]
     );
 

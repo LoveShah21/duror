@@ -33,6 +33,24 @@
         }
       }
     },
+    "cost_policy": {
+      "type": "object",
+      "properties": {
+        "ceiling_usd": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "warn_at_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "on_exceed": {
+          "type": "string",
+          "enum": ["hard_fail", "pause_needs_review"]
+        }
+      }
+    },
     "steps": {
       "type": "array",
       "minItems": 1,
