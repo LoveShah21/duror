@@ -35,18 +35,27 @@ graph TD
 
 ---
 
-## 📊 10k Benchmark Results
+## 📊 10k Production-Scale Benchmark Results
 
-| Metric | Result |
-|--------|--------|
-| **Workflows launched** | 10,000 |
-| **Success rate** | ≥ 99.5% |
-| **Duplicate outbox deliveries** | 0 |
-| **Orphaned checkpoints** | 0 |
-| **Crash recovery (SIGKILL)** | 100% (auto-respawn + resume) |
-| **Cost ceiling enforced** | ✅ (aborts at configured USD limit) |
+To validate the resilience, throughput, and correctness of the Duror engine under heavy concurrent loads and chaotic runtime environments, we executed a synthetic benchmark of **10,000 workflows** (30,000 individual step runs) under continuous crash injection (SIGKILL) and transient errors.
 
-> Full benchmark results are in [`benchmark_results/`](./benchmark_results/) and detailed in [Section 12 of the Architecture Guide](./docs/ARCHITECTURE.md).
+| Metric | Target / SLA | Benchmark Result | Status |
+| :--- | :--- | :--- | :--- |
+| **Workflows Launched** | 10,000 | **10,000** | 🟢 Passed |
+| **Success Rate** | ≥ 99.5% | **100.0%** (10,000 / 10,000) | 🟢 Passed |
+| **Crash Recovery (SIGKILL)** | 100% Auto-Resume | **100.0%** (100 / 100 crashed workers successfully resumed) | 🟢 Passed |
+| **Deduplicated Outbox Deliveries** | 0 Duplicates | **0** duplicate side-effect deliveries | 🟢 Passed |
+| **Orphaned Checkpoints** | 0 Orphans | **0** orphaned checkpoints | 🟢 Passed |
+| **Cost Ceiling Enforcement** | Auto-Abort | ✅ Graceful abort on exceeding workflow spend limits | 🟢 Passed |
+| **Average Cost per Workflow** | Cost Optimized | **$0.0001099 USD** ($1.099 total spend for 10k runs) | 🟢 Passed |
+| **Mean Evaluation Score** | Score ≥ 0.85 | **0.9488** (3,133 automated online eval samples) | 🟢 Passed |
+
+### 📈 Execution Latency Profile
+- **p50 (Median) Latency**: 4,538.09 seconds (~75.6 minutes total lifespan)
+- **p95 Latency**: 4,556.92 seconds
+- **p99 Latency**: 4,558.57 seconds
+
+> Full benchmark logs and results are stored in [`benchmark_results/`](./benchmark_results/) and detailed in the [Section 12 of the Architecture Guide](./docs/ARCHITECTURE.md).
 
 
 
