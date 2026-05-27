@@ -1,0 +1,22 @@
+{
+  "total_launched": 10000,
+  "completed_success": 10000,
+  "success_rate_pct": 100.0,
+  "failed_non_retryable": 0,
+  "failed_rate_pct": 0.0,
+  "recovered_after_crash": 100,
+  "recovery_rate_pct": 100.0,
+  "mean_duration_sec": 4380.9009725462,
+  "p50_duration_sec": 4538.091348,
+  "p95_duration_sec": 4556.920432,
+  "p99_duration_sec": 4558.566461,
+  "mean_cost_per_workflow": 0.00010993400085862958,
+  "total_estimated_cost": 1.099235,
+  "prompt_cache_hit_rate_pct": 0.0,
+  "estimated_cost_saved_usd": 0.0,
+  "duplicate_outbox_deliveries": 0,
+  "orphaned_checkpoints": 0,
+  "eval_sample_count": 3133,
+  "mean_eval_score": 0.9487711339856046,
+  "flaky_evals": 20
+}
