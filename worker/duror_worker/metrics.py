@@ -91,6 +91,27 @@ if _PROMETHEUS_AVAILABLE:
         'Total evaluation execution errors',
         ['workflow_name', 'step_name', 'error_type', 'tenant_id']
     )
+
+    # 11. duror_prompt_cache_hits_total (counter)
+    PROMPT_CACHE_HITS = Counter(
+        'duror_prompt_cache_hits_total',
+        'Total prompt cache hits',
+        ['workflow_name', 'step_name', 'model', 'tenant_id']
+    )
+
+    # 12. duror_prompt_cache_misses_total (counter)
+    PROMPT_CACHE_MISSES = Counter(
+        'duror_prompt_cache_misses_total',
+        'Total prompt cache misses',
+        ['workflow_name', 'step_name', 'model', 'tenant_id']
+    )
+
+    # 13. duror_prompt_cache_cost_saved_usd_total (counter)
+    PROMPT_CACHE_COST_SAVED = Counter(
+        'duror_prompt_cache_cost_saved_usd_total',
+        'Total estimated cost saved due to prompt cache hits',
+        ['workflow_name', 'step_name', 'model', 'tenant_id']
+    )
 else:
     # No-op stubs so import always works
     class _NoOpMetric:
@@ -111,6 +132,9 @@ else:
     EVAL_SCORE = _NoOpMetric()
     EVAL_JUDGE_VARIANCE = _NoOpMetric()
     EVAL_ERRORS = _NoOpMetric()
+    PROMPT_CACHE_HITS = _NoOpMetric()
+    PROMPT_CACHE_MISSES = _NoOpMetric()
+    PROMPT_CACHE_COST_SAVED = _NoOpMetric()
 
     # Pre-register dead letter counter to appear in metrics even if 0
     # Since _PROMETHEUS_AVAILABLE is false, we don't need real registration.

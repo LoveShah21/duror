@@ -9,7 +9,7 @@ import { trace, Span, SpanKind, propagation, context } from '@opentelemetry/api'
 import { query, withTransaction, acquireWorkflowLock } from '../db/client';
 import { enqueueStepRun } from '../queue/producer';
 import { tracer, startWorkflowSpan, serializeSpanContext, parseTraceparent, activeWorkflowSpans, closeWorkflowSpan, updateWorkflowSpanStatus } from '../telemetry';
-import { workflowRunsCounter, workflowDurationHistogram } from '../metrics';
+import { workflowRunsCounter, workflowDurationHistogram, costCeilingExceededCounter } from '../metrics';
 
 // Custom V1 Errors
 export class NotImplementedInV1Error extends Error {
@@ -23,6 +23,13 @@ export class ExpressionEvaluationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ExpressionEvaluationError';
+  }
+}
+
+export class CostCeilingExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CostCeilingExceededError';
   }
 }
 
@@ -47,6 +54,11 @@ export interface WorkflowDefinition {
   };
   checkpoint_policy?: {
     mode: 'all_steps' | 'explicit';
+  };
+  cost_policy?: {
+    ceiling_usd?: number;
+    warn_at_pct?: number;
+    on_exceed?: 'hard_fail' | 'pause_needs_review';
   };
 }
 
@@ -310,6 +322,7 @@ async function pauseForReview(
  * Executes a single state transition for a workflow run using advisory locks.
  */
 export async function runTransition(workflowRunId: string): Promise<void> {
+  let costCeilingErrorToThrow: Error | null = null;
   await withTransaction(async (client) => {
     // 1. Acquire transaction-level advisory lock scoped to workflow_run_id
     await acquireWorkflowLock(client, workflowRunId);
@@ -323,6 +336,112 @@ export async function runTransition(workflowRunId: string): Promise<void> {
       throw new Error(`Workflow run ${workflowRunId} not found`);
     }
     const workflowRun = runResult.rows[0];
+    console.log(`[COST CHECK] workflowRunId=${workflowRunId} cost_ceiling_usd=${workflowRun.cost_ceiling_usd} total_cost_usd=${workflowRun.total_cost_usd}`);
+
+    // Check cost ceiling before executing next steps
+    if (workflowRun.cost_ceiling_usd) {
+      const totalCost = workflowRun.total_cost_usd ?? 0.0;
+      const ceiling = workflowRun.cost_ceiling_usd;
+      const pct = totalCost / ceiling;
+      const warnPct = workflowRun.cost_warn_at_pct ?? 0.8;
+
+      if (pct >= warnPct && !workflowRun.cost_warn_emitted) {
+        // Emit cost warning
+        const span = activeWorkflowSpans.get(workflowRunId);
+        if (span) {
+          span.addEvent('workflow.cost_warning', {
+            'total_cost_usd': totalCost,
+            'cost_ceiling_usd': ceiling,
+            'warn_pct': warnPct
+          });
+        }
+        await client.query(
+          `UPDATE workflow_runs SET cost_warn_emitted = true WHERE id = $1`,
+          [workflowRunId]
+        );
+        notifyWorkflowUpdate(workflowRunId, {
+          type: 'workflow.cost_warning',
+          id: workflowRunId,
+          total_cost_usd: totalCost,
+          cost_ceiling_usd: ceiling
+        });
+      }
+
+      if (totalCost >= ceiling) {
+        const errorMsg = `Workflow ${workflowRun.workflow_name} exceeded cost ceiling: $${totalCost.toFixed(4)} >= $${ceiling.toFixed(4)}`;
+        const exceedAction = workflowRun.cost_exceed_action ?? 'hard_fail';
+
+        costCeilingExceededCounter.labels({
+          workflow_name: workflowRun.workflow_name,
+          tenant_id: workflowRun.tenant_id
+        }).inc();
+
+        if (exceedAction === 'pause_needs_review') {
+          await pauseForReview(client, workflowRunId, workflowRun, null, 'cost_check', errorMsg);
+          const span = activeWorkflowSpans.get(workflowRunId);
+          if (span) {
+            span.addEvent('workflow.cost_ceiling_exceeded', {
+              'total_cost_usd': totalCost,
+              'cost_ceiling_usd': ceiling,
+              'action': exceedAction
+            });
+          }
+          return;
+        } else {
+          // Default: hard_fail
+          await client.query(
+            `UPDATE workflow_runs
+             SET status = 'failed',
+                 failed_at = NOW(),
+                 failure_reason = $1,
+                 error_message = $2,
+                 updated_at = NOW()
+             WHERE id = $3`,
+            [errorMsg, errorMsg, workflowRunId]
+          );
+
+          const span = activeWorkflowSpans.get(workflowRunId);
+          if (span) {
+            span.addEvent('workflow.cost_ceiling_exceeded', {
+              'total_cost_usd': totalCost,
+              'cost_ceiling_usd': ceiling,
+              'action': exceedAction
+            });
+            span.recordException(new CostCeilingExceededError(errorMsg));
+          }
+
+          await closeWorkflowSpan(workflowRunId, 'failed', client);
+
+          workflowRunsCounter.labels({
+            workflow_name: workflowRun.workflow_name,
+            workflow_version: workflowRun.workflow_version,
+            tenant_id: workflowRun.tenant_id,
+            outcome: 'failed',
+          }).inc();
+
+          const start = new Date(workflowRun.created_at).getTime();
+          const durationSec = (Date.now() - start) / 1000;
+          workflowDurationHistogram.labels({
+            workflow_name: workflowRun.workflow_name,
+            workflow_version: workflowRun.workflow_version,
+            tenant_id: workflowRun.tenant_id,
+            outcome: 'failed',
+          }).observe(durationSec);
+
+          notifyWorkflowUpdate(workflowRunId, {
+            type: 'workflow.failed',
+            id: workflowRunId,
+            status: 'failed',
+            failure_mode: WorkflowFailureMode.HARD_FAIL,
+            step_name: 'cost_check',
+            error_message: errorMsg
+          });
+
+          costCeilingErrorToThrow = new CostCeilingExceededError(errorMsg);
+          return;
+        }
+      }
+    }
 
     // If workflow run is in a terminal state, no transitions are needed
     // Note: 'paused' is NOT terminal — it resumes via PATCH /workflows/:id/resume
@@ -582,6 +701,10 @@ export async function runTransition(workflowRunId: string): Promise<void> {
       latest_step_run_id: stepRunId
     });
   });
+
+  if (costCeilingErrorToThrow) {
+    throw costCeilingErrorToThrow;
+  }
 }
 
 /**
@@ -617,6 +740,16 @@ export async function completeStepRun(
       if (!stepRun.checkpoint_id) {
         throw new Error(`Step run ${stepRunId} is completed but has no checkpoint_id`);
       }
+      // Sum costs and update total_cost_usd in workflow_runs
+      const costSumRes = await client.query(
+        `SELECT COALESCE(SUM(cost_usd), 0.0)::double precision as total_cost_usd FROM step_runs WHERE workflow_run_id = $1`,
+        [workflowRunId]
+      );
+      const totalCostUsd = costSumRes.rows[0].total_cost_usd;
+      await client.query(
+        `UPDATE workflow_runs SET total_cost_usd = $1, updated_at = NOW() WHERE id = $2`,
+        [totalCostUsd, workflowRunId]
+      );
       return;
     }
 
@@ -668,13 +801,21 @@ export async function completeStepRun(
       [params.output_payload, checkpointId, params.eval_score ?? null, params.eval_reasoning ?? null, stepRunId]
     );
 
-    // 3. Advance workflow current_step_index and last_checkpoint_id
+    // Update the total_cost_usd in workflow_runs by summing cost_usd of all step_runs
+    const costSumRes = await client.query(
+      `SELECT COALESCE(SUM(cost_usd), 0.0)::double precision as total_cost_usd FROM step_runs WHERE workflow_run_id = $1`,
+      [workflowRunId]
+    );
+    const totalCostUsd = costSumRes.rows[0].total_cost_usd;
+    console.log(`[DEBUG completeStepRun] workflowRunId=${workflowRunId} costSumRes.rows=${JSON.stringify(costSumRes.rows)} totalCostUsd=${totalCostUsd}`);
+
+    // 3. Advance workflow current_step_index and last_checkpoint_id, and update total_cost_usd
     const nextStepIndex = stepRun.step_index + 1;
     await client.query(
       `UPDATE workflow_runs 
-       SET current_step_index = $1, last_checkpoint_id = $2, updated_at = NOW() 
-       WHERE id = $3`,
-      [nextStepIndex, checkpointId, workflowRunId]
+       SET current_step_index = $1, last_checkpoint_id = $2, total_cost_usd = $3, updated_at = NOW() 
+       WHERE id = $4`,
+      [nextStepIndex, checkpointId, totalCostUsd, workflowRunId]
     );
   });
 
@@ -719,6 +860,17 @@ export async function failStepRun(
        SET status = 'failed', error_message = $1, error_type = $2, completed_at = NOW() 
        WHERE id = $3`,
       [error.message, error.type ?? 'GENERIC_ERROR', stepRunId]
+    );
+
+    // Update the total_cost_usd in workflow_runs by summing cost_usd of all step_runs
+    const costSumRes = await client.query(
+      `SELECT COALESCE(SUM(cost_usd), 0.0)::double precision as total_cost_usd FROM step_runs WHERE workflow_run_id = $1`,
+      [workflowRunId]
+    );
+    const totalCostUsd = costSumRes.rows[0].total_cost_usd;
+    await client.query(
+      `UPDATE workflow_runs SET total_cost_usd = $1, updated_at = NOW() WHERE id = $2`,
+      [totalCostUsd, workflowRunId]
     );
   });
 

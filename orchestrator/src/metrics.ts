@@ -13,4 +13,10 @@ export const workflowDurationHistogram = new Histogram({
   buckets: [1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600],
 });
 
+export const costCeilingExceededCounter = new Counter({
+  name: 'duror_cost_ceiling_exceeded_total',
+  help: 'Total estimated workflows exceeded cost ceiling',
+  labelNames: ['workflow_name', 'tenant_id'],
+});
+
 export { register };

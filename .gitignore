@@ -9,3 +9,4 @@ dist/
 *.txt
 *.pid
 .eval_results/
+benchmark_results/
